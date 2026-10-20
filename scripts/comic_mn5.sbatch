@@ -19,7 +19,7 @@ export UV_OFFLINE=1 OMP_NUM_THREADS=8
 mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
 export MASTER_ADDR="${nodes[0]}"
 export MASTER_PORT="${MASTER_PORT:-29500}"
-# Relative neighbours stay valid when the complete dataset is transferred.
+# Read the transferred TARs sequentially using their Energon metadata.
 srun --cpu-bind=none "$COMIC_ENV/bin/torchrun" \
   --nnodes="$SLURM_NNODES" --nproc_per_node=4 \
   --rdzv_id="$SLURM_JOB_ID" --rdzv_backend=c10d \
@@ -29,5 +29,4 @@ srun --cpu-bind=none "$COMIC_ENV/bin/torchrun" \
   --training.output-dir "$COMIC_STORAGE/training_runs/mn5_debug_$SLURM_JOB_ID" \
   --data.data-path "$COMIC_STORAGE/prova_energonWebdataset/energon_metadataset.yaml" \
   --data.comic-root "$COMIC_STORAGE/prova_energonWebdataset" \
-  --data.comic-index "$COMIC_STORAGE/prova_energonWebdataset/comic_sequences.sqlite" \
   --data.comic-catalog "$COMIC_STORAGE/task_catalog/task_catalog_v1.json" "$@"

@@ -1,4 +1,4 @@
-"""User-run index builder and bounded model-input inspection. Never trains."""
+"""User-run bounded model-input inspection of sequential comic groups. Never trains."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ def inspect(args):
     from megatron.energon.dataset_config import get_dataset_from_config
     from megatron.energon.flavors.webdataset.sample_decoder import SampleDecoder
     from data.comic_encoder import cooker_comics
-    from data.comic_tasks import fixed_seed, NoTask
+    from data.comic_tasks import NoTask
     from data.task_encoder_factory import build_task_encoder
     from train.config import Config
     from train.config_manager import ConfigManager
@@ -29,8 +29,9 @@ def inspect(args):
     config = ConfigManager(Config).parse_args(["--config", args.config])
     data = replace(config.data)
     if args.force_pages is not None:
-        data.comic_multi_probability = 0. if args.force_pages == 1 else 1.
-        data.comic_three_probability = 1. if args.force_pages == 3 else 0.
+        data.comic_single_page_probability = float(args.force_pages == 1)
+        data.comic_double_page_probability = float(args.force_pages == 2)
+        data.comic_triple_page_probability = float(args.force_pages == 3)
     processor = AutoProcessor.from_pretrained(config.training.model_dir, local_files_only=True,
                                              max_pixels=1048576)
     if config.training.chat_template not in ("", "NULL"):
@@ -49,59 +50,56 @@ def inspect(args):
     out.mkdir(parents=True, exist_ok=False)
     counts = Counter()
     records = []
-    try:
-        for raw in islice(loader, args.max_anchors):
-            counts["anchors"] += 1
-            try:
-                cooked, task, keys = encoder.make_sample(
-                    cooker_comics(raw), seed=fixed_seed(data.val_seed, raw["__key__"], args.split))
-                if args.force_pages is not None and len(keys) != args.force_pages:
-                    counts["unavailable_page_count"] += 1
-                    continue
-                packed = encoder.encode_prepared_sample(cooked)
-            except (SkipSample, NoTask):
-                counts["skipped"] += 1
+
+    def prepared():
+        pages = (cooker_comics(raw) for raw in islice(loader, args.max_anchors))
+        yield from encoder.inspect_stream(pages)
+
+    for cooked, task, keys in prepared():
+        counts["examples_considered"] += 1
+        try:
+            if args.force_pages is not None and len(keys) != args.force_pages:
+                counts["unavailable_page_count"] += 1
                 continue
-            number = len(records)
-            images = cooked.images or [cooked.image]
-            paths = []
-            for page, image in enumerate(images, 1):
-                path = out / f"sample-{number:03d}-page-{page}.png"
-                encoder.prepare_image(image).save(path)
-                paths.append(path.name)
-            record = {"key": raw["__key__"], "page_keys": keys, "family": task["family"],
-                      "messages": cooked.messages, "render": task.get("render"),
-                      "preview_images": paths, "tokens": packed.length,
-                      "supervised_tokens": int((packed.labels != -100).sum()),
-                      "estimated_tokens": task["estimated_context_tokens"],
-                      "image_grids": packed.image_grid_thw.tolist()}
-            (out / f"sample-{number:03d}.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2) + "\n")
-            records.append(record)
-            counts[f"{len(keys)}_pages"] += 1
-            counts["family:" + task["family"]] += 1
-            print(f"{number}: {task['family']}, {len(keys)} page(s), {packed.length} tokens", flush=True)
-            if len(records) >= args.samples:
-                break
-        summary = {"counts": dict(counts), "encoder_counts": dict(encoder.counts),
-                   "examples": len(records)}
-        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(json.dumps(summary, indent=2))
-        if not records:
-            raise RuntimeError("No valid examples found; inspect settings and context limit.")
-    finally:
-        if encoder._index is not None:
-            encoder._index.close()
+            packed = encoder.encode_prepared_sample(cooked)
+        except (SkipSample, NoTask):
+            counts["skipped"] += 1
+            continue
+        number = len(records)
+        images = cooked.images or [cooked.image]
+        paths = []
+        for page, image in enumerate(images, 1):
+            path = out / f"sample-{number:03d}-page-{page}.png"
+            encoder.prepare_image(image).save(path)
+            paths.append(path.name)
+        record = {"key": cooked.__key__, "page_keys": keys, "family": task["family"],
+                  "messages": cooked.messages, "render": task.get("render"),
+                  "answer_format": task["answer_format"],
+                  "requested_pages": task["requested_pages"],
+                  "context_bucket": task["context_bucket"],
+                  "preview_images": paths, "tokens": packed.length,
+                  "supervised_tokens": int((packed.labels != -100).sum()),
+                  "estimated_tokens": task["estimated_context_tokens"],
+                  "image_grids": packed.image_grid_thw.tolist()}
+        (out / f"sample-{number:03d}.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        records.append(record)
+        counts[f"{len(keys)}_pages"] += 1
+        counts["family:" + task["family"]] += 1
+        print(f"{number}: {task['family']}, {len(keys)} page(s), {packed.length} tokens", flush=True)
+        if len(records) >= args.samples:
+            break
+    summary = {"counts": dict(counts), "encoder_counts": dict(encoder.counts),
+               "examples": len(records)}
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    if not records:
+        raise RuntimeError("No valid examples found; inspect settings and context limit.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    index = commands.add_parser("index")
-    index.add_argument("--root", required=True)
-    index.add_argument("--catalog", required=True)
-    index.add_argument("--output", required=True)
-    index.add_argument("--overwrite", action="store_true")
     preview = commands.add_parser("inspect")
     preview.add_argument("--config", required=True)
     preview.add_argument("--split", choices=["train", "val", "test"], default="val")
@@ -112,12 +110,7 @@ def main():
     args = parser.parse_args()
     if args.command == "inspect" and (args.samples < 1 or args.max_anchors < 1):
         parser.error("--samples and --max-anchors must be positive")
-    if args.command == "index":
-        from data.comic_index import build_index
-        result = build_index(args.root, args.output, args.catalog, overwrite=args.overwrite)
-        print(json.dumps(result, indent=2))
-    else:
-        inspect(args)
+    inspect(args)
 
 
 if __name__ == "__main__":

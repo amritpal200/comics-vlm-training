@@ -1,9 +1,9 @@
-"""Energon adapter with restorable anchor-based 1/2/3-page tasks."""
+"""Energon adapter with restorable sequential 1/2/3-page tasks."""
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import fields
-import json
+import math
 import os
 from pathlib import Path
 import random
@@ -13,7 +13,7 @@ from megatron.energon import Cooker, SkipSample, basic_sample_keys, stateless
 from megatron.energon.edataclass import edataclass
 from megatron.energon.flavors.base_dataset import Sample
 
-from data.comic_index import ComicIndex, IMAGE_EXTENSIONS
+from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, dataset_manifest
 from data.comic_tasks import NoTask, TaskSelector, fixed_seed, messages_for
 from data.cookers import EnergonSample
 from data.energon_dataloader import PackedBatchEncoder
@@ -41,12 +41,22 @@ class ComicBatchEncoder(PackedBatchEncoder):
         super().__init__(*args, **kwargs)
         self.data_args, self.split = data_args, split
         self._pid = None
-        self._catalog = self._index = self._selector = None
+        self._catalog = self._selector = None
+        self._shards = None
         self.counts = Counter()
         if data_args.pretrain:
             raise ValueError("ComicMaestro requires SFT (data.pretrain=false)")
-        if not data_args.comic_root or not data_args.comic_index:
-            raise ValueError("Set data.comic_root and data.comic_index")
+        if not data_args.comic_root:
+            raise ValueError("Set data.comic_root")
+        formats = data_args.comic_format_weights
+        if (set(formats) - {"normal", "list", "dictionary"}
+                or any(not math.isfinite(v) or v < 0 for v in formats.values())
+                or not sum(formats.values()) > 0):
+            raise ValueError("comic_format_weights needs positive total weight and known formats")
+        if data_args.comic_answer_format not in ("mixed", "normal", "list", "dictionary", "json", "wrapped"):
+            raise ValueError("Unknown comic_answer_format")
+        if data_args.comic_metrics_interval < 1:
+            raise ValueError("comic_metrics_interval must be positive")
         if data_args.comic_max_image_size < 1:
             raise ValueError("comic_max_image_size must be positive")
 
@@ -54,15 +64,13 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if self._pid != os.getpid():
             from comic_maestro.instructions.compact import TaskCatalog
 
-            if self._index is not None:
-                self._index.close()
             self._catalog = TaskCatalog.load(self.data_args.comic_catalog)
-            self._index = ComicIndex(self.data_args.comic_root, self.data_args.comic_index,
-                                     self._catalog.sha256)
+            self._shards = set(dataset_manifest(self.data_args.comic_root)["splits"][self.split])
             self._selector = TaskSelector(
                 self._catalog, self.tokenizer, seq_len=self.row_length,
-                multi_probability=self.data_args.comic_multi_probability,
-                three_probability=self.data_args.comic_three_probability,
+                page_probabilities=(self.data_args.comic_single_page_probability,
+                                    self.data_args.comic_double_page_probability,
+                                    self.data_args.comic_triple_page_probability),
                 family_weights=self.data_args.comic_family_weights,
                 context_weights=self.data_args.comic_context_weights,
             )
@@ -70,9 +78,9 @@ class ComicBatchEncoder(PackedBatchEncoder):
             self.counts = Counter()
 
     def __getstate__(self):
-        # SQLite connections are worker-local, never pickled into a loader.
+        # Worker-local catalogs are reloaded after process creation.
         state = self.__dict__.copy()
-        for name in ("_pid", "_catalog", "_index", "_selector"):
+        for name in ("_pid", "_catalog", "_selector", "_shards"):
             state[name] = None
         return state
 
@@ -100,27 +108,27 @@ class ComicBatchEncoder(PackedBatchEncoder):
         from comic_maestro.instructions.representations import render_references
 
         self._resources()
+        anchor = sample[0] if isinstance(sample, list) else sample
         if seed is None:
             seed = (random.getrandbits(64) if self.split == "train"
-                    else fixed_seed(self.data_args.val_seed, sample.__key__, self.split))
-        rows = self._index.window(sample.__key__, self.split)
-        # Require source identity, not a basename-only lookup.
-        sources = sample.__sources__
-        if not sources or not any(
-            Path(str(src.dataset_path)).resolve() == self._index.root
-            and src.shard_name == rows[0]["shard"] for src in sources
-        ):
-            raise ValueError(f"{sample.__key__}: source dataset/shard disagrees with comic index")
+                    else fixed_seed(self.data_args.val_seed, anchor.__key__, self.split))
+        pages = sample if isinstance(sample, list) else [sample]
+        sample = pages[0]
+        for page in pages:
+            if not page.__sources__ or not all(
+                Path(str(src.dataset_path)).resolve() == Path(self.data_args.comic_root).resolve()
+                and src.shard_name in self._shards for src in page.__sources__
+            ):
+                raise ValueError(f"{page.__key__}: source dataset/shard disagrees with split")
+        if any(not consecutive_pages(a, b) for a, b in zip(pages, pages[1:])):
+            raise ValueError("Nonconsecutive pages passed to comic encoder")
         rng = random.Random(seed)
-        attempt_multi = len(rows) >= 2 and rng.random() < self.data_args.comic_multi_probability
-        documents = [sample.document]
-        if attempt_multi:
-            documents += [self._index.document(row) for row in rows[1:]]
+        documents = [page.document for page in pages]
         self.record("anchors")
-        self.record(f"available_{len(rows)}_pages")
-        task, count, fallback = self._selector.select(documents, rng, attempt_multi=attempt_multi)
-        selected_rows = rows[:count]
-        images = [sample.image.convert("RGB")] + [self._index.image(row) for row in selected_rows[1:]]
+        self.record(f"available_{len(pages)}_pages")
+        task, count, fallback = self._selector.select(documents, rng)
+        selected = pages[:count]
+        images = [page.image.convert("RGB") for page in selected]
         for image, document in zip(images, documents):
             if list(image.size) != document["tasks"]["metadata"]["image_size"]:
                 raise ValueError(f"{sample.__key__}: image dimensions disagree with task coordinates")
@@ -128,45 +136,113 @@ class ComicBatchEncoder(PackedBatchEncoder):
             images = [render_references(images[0], task.get("render", {}))]
         else:
             images = [render_page(im, task, i + 1) for i, im in enumerate(images)]
-        # Append neighbours' provenance; restoration still uses the anchor's key.
-        from megatron.energon.epathlib import EPath
-        from megatron.energon.source_info import SourceInfo
-
-        extra = tuple(SourceInfo(dataset_path=EPath(str(self._index.root)), index=row["key"],
-                                 shard_name=row["shard"],
-                                 file_names=(row["json_member"], row["image_member"]))
-                      for row in selected_rows[1:])
         keys = {field.name: getattr(sample, field.name) for field in fields(Sample)}
-        keys["__sources__"] = (*sources, *extra)
+        keys["__sources__"] = tuple(src for page in selected for src in page.__sources__)
+        answer_format = self.data_args.comic_answer_format
+        if answer_format == "mixed":
+            weights = self.data_args.comic_format_weights
+            answer_format = rng.choices(list(weights), weights=list(weights.values()))[0]
+        task["answer_format"] = answer_format
+        task["page_fallback"] = fallback
         cooked = EnergonSample(
             **keys, image=images[0] if count == 1 else None,
             images=images if count > 1 else None,
-            messages=messages_for(task, count, self.data_args.comic_answer_format),
+            messages=messages_for(task, count, answer_format),
         )
         self.record(f"selected_{count}_pages")
         self.record("family:" + task["family"])
         if fallback:
             self.record("multi_to_single_fallback")
-        return cooked, task, [row["key"] for row in selected_rows]
+        return cooked, task, [page.__key__ for page in selected]
 
-    @stateless(restore_seeds=True, failure_tolerance=0)
-    def encode_sample(self, sample):
+    def build_train_datasets(self, **kwargs):
+        if kwargs.get("shuffle_buffer_size") not in (None, 0, 1):
+            raise ValueError("Sequential comics require shuffle_buffer_size=0 (shuffle TARs only)")
+        for loaded in kwargs["datasets"]:
+            factory = loaded.dataset
+            factory.parallel_shard_iters = 1
+            factory.max_samples_per_sequence = None
+            factory.shuffle_over_epochs = 1
+        return super().build_train_datasets(**kwargs)
+
+    def build_encode_sample(self, dataset, *, worker_config):
+        from data.comic_rolling import ComicRollingDataset
+        return ComicRollingDataset(dataset, self, worker_config=worker_config)
+
+    def encode_window(self, pages, seed):
+        """Pure window -> example; the rolling wrapper persists seed and input keys."""
+        from comic_maestro.instructions.compact import CompactResolver
+        self._resources()
+        for page in pages:
+            CompactResolver(page.document, self._catalog, verify_annotations=True)
+        consumed = 1
         try:
-            cooked, task, keys = self.make_sample(sample)
+            cooked, task, keys = self.make_sample(pages, seed=seed)
+            consumed = len(keys)
             encoded = self.encode_prepared_sample(cooked)
-            self.record("encoded")
-            self.record(f"encoded_{len(keys)}_pages")
-            return encoded
         except NoTask:
-            self.record("no_enabled_task")
-            raise SkipSample()
-        finally:
-            every = self.data_args.comic_log_every
-            if every > 0 and self.counts["anchors"] and self.counts["anchors"] % every == 0:
-                logger.info(f"comic worker pid={os.getpid()} split={self.split}: "
-                            + json.dumps(dict(self.counts), sort_keys=True))
+            return None, consumed, "no_enabled_task"
+        except SkipSample:
+            return None, consumed, "encoding_rejected"
+        vision = int((encoded.input_ids == self.image_token_id).sum())
+        encoded.comic = {
+            "family": task["family"], "format": task["answer_format"],
+            "pages": consumed, "requested_pages": task["requested_pages"],
+            "context": task["context_bucket"], "requested_context": task["requested_context"],
+            "page_fallback": int(task["page_fallback"]),
+            "vision_tokens": vision, "text_tokens": encoded.length - vision,
+            "assistant_tokens": int((encoded.labels != -100).sum()),
+            "tokens": encoded.length,
+        }
+        self.record("encoded")
+        self.record(f"encoded_{consumed}_pages")
+        return encoded, consumed, None
 
-    @stateless(restore_seeds=True)
+    def inspect_stream(self, pages):
+        """CPU preview uses the same rolling consumption and boundary rules."""
+        from itertools import islice
+        source, buffer = iter(pages), []
+        while True:
+            buffer.extend(islice(source, 3 - len(buffer)))
+            if not buffer:
+                return
+            count = 1
+            while count < len(buffer) and consecutive_pages(buffer[count - 1], buffer[count]):
+                count += 1
+            seed = fixed_seed(self.data_args.val_seed, buffer[0].__key__, self.split)
+            consumed = 1
+            try:
+                from comic_maestro.instructions.compact import CompactResolver
+                self._resources()
+                for page in buffer[:count]:
+                    CompactResolver(page.document, self._catalog, verify_annotations=True)
+                cooked, task, keys = self.make_sample(buffer[:count], seed=seed)
+                consumed = len(keys)
+                yield cooked, task, keys
+            except NoTask:
+                self.record("no_enabled_task")
+            finally:
+                del buffer[:consumed]
+
+    @stateless
+    def pack_selected_samples(self, samples):
+        batch = super().pack_selected_samples(samples)
+        batch["comic_records"] = [sample.comic for sample in samples]
+        return batch
+
+    @stateless
     def select_samples_to_pack(self, samples):
-        # Energon restores this random state along with sample selection.
-        return super().select_samples_to_pack(samples)
+        # Greedy packing preserves arrival order; no length sort or shuffle.
+        groups, group, used, rows = [], [], 0, 1
+        for sample in samples:
+            if used + sample.length > self.row_length:
+                rows += 1
+                used = 0
+            if rows > self.rows:
+                groups.append(group)
+                group, rows = [], 1
+            group.append(sample)
+            used += sample.length
+        if group:
+            groups.append(group)
+        return groups

@@ -2,7 +2,6 @@
 
     python -m unittest discover -s models/tests -p test_comic_training.py -v
 """
-from contextlib import closing
 import json
 from pathlib import Path
 import random
@@ -14,7 +13,6 @@ import torch
 import yaml
 from PIL import Image
 
-from data.comic_index import ComicIndex, build_index
 from data.comic_tasks import NoTask, TaskSelector, messages_for
 from train.config import Data
 
@@ -85,9 +83,7 @@ def fixture(root):
     (root / ".nv-meta").mkdir()
     (root / ".nv-meta/split.yaml").write_text(yaml.safe_dump({"split_parts": splits, "exclude": []}))
     catalog = pages / "task_catalog.json"
-    index = root / "sequences.sqlite"
-    build_index(root, index, catalog)
-    return pages, splits, catalog, index
+    return pages, splits, catalog
 
 
 class ComicsTests(unittest.TestCase):
@@ -97,7 +93,7 @@ class ComicsTests(unittest.TestCase):
 
         cls.temporary = tempfile.TemporaryDirectory()
         cls.root = Path(cls.temporary.name)
-        cls.pages, cls.splits, cls.catalog_path, cls.index_path = fixture(cls.root)
+        cls.pages, cls.splits, cls.catalog_path = fixture(cls.root)
         cls.catalog = TaskCatalog.load(cls.catalog_path)
         cls.docs = [json.loads((cls.pages / f"p{i:02d}.json").read_text()) for i in range(12)]
 
@@ -105,49 +101,210 @@ class ComicsTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def index(self):
-        return ComicIndex(self.root, self.index_path, self.catalog.sha256)
-
     def selector(self, pages=3, weights=None):
         return TaskSelector(self.catalog, FakeTokenizer(), seq_len=8192,
-                            multi_probability=0 if pages == 1 else 1,
-                            three_probability=1 if pages == 3 else 0,
+                            page_probabilities=tuple(float(pages == n) for n in (1, 2, 3)),
                             family_weights=weights)
 
-    def test_windows_cross_shards_but_not_splits(self):
-        index = self.index()
-        try:
-            self.assertEqual([r["key"] for r in index.window("p02", "train")],
-                             ["p02", "p03", "p04"])
-            self.assertEqual(len(index.window("p08", "val")), 1)
-            with self.assertRaisesRegex(ValueError, "not indexed"):
-                index.window("p06", "train")
-            self.assertEqual(index.image(index.window("p00", "train")[0]).size, (80, 100))
-        finally:
-            index.close()
+    def page(self, i, shard=None):
+        from data.comic_encoder import ComicPage
+        from megatron.energon.epathlib import EPath
+        from megatron.energon.source_info import SourceInfo
+        shard = shard or ("a.tar" if i < 3 else "b.tar" if i < 6 else "v.tar")
+        return ComicPage(__key__=f"p{i:02d}", __restore_key__=("synthetic", i),
+                         __sources__=(SourceInfo(dataset_path=EPath(str(self.root)), index=i,
+                                                 shard_name=shard, file_names=()),),
+                         __subflavors__={"type_dataset": "comics"},
+                         document=self.docs[i], image=Image.new("RGB", (80, 100), "white"))
 
-    def test_catalog_mismatch_is_fatal(self):
-        with self.assertRaisesRegex(ValueError, "mismatch"):
-            ComicIndex(self.root, self.index_path, "wrong")
+    def encoder(self, multi=1, three=1):
+        from data.task_encoder_factory import build_task_encoder
+        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+                    seq_len=8192, comic_single_page_probability=1-multi,
+                    comic_double_page_probability=multi*(1-three),
+                    comic_triple_page_probability=multi*three, comic_log_every=0)
+        return build_task_encoder(data, FakeProcessor(), image_token_id=10,
+                                  video_token_id=-1, spatial_merge_size=2)[0]
 
-    def test_index_rejects_image_checksum_mismatch(self):
-        import io
+    def test_sequential_consumption_and_leftovers(self):
+        for multi, three, expected in [(0, 0, [["p00"], ["p01"], ["p02"]]),
+                                       (1, 0, [["p00", "p01"], ["p02"]]),
+                                       (1, 1, [["p00", "p01", "p02"]])]:
+            encoder = self.encoder(multi, three)
+            got = list(encoder.inspect_stream([self.page(i) for i in range(3)]))
+            self.assertEqual([keys for _, _, keys in got], expected)
+        encoder = self.encoder()
+        got = list(encoder.inspect_stream([self.page(0)]))
+        self.assertEqual(got[0][2], ["p00"])
+        # Adjacent positions across TARs must not be joined.
+        got = list(encoder.inspect_stream([self.page(i) for i in range(2, 5)]))
+        self.assertEqual([keys for _, _, keys in got], [["p02"], ["p03", "p04"]])
 
-        root = self.root / "bad_image"
-        (root / ".nv-meta").mkdir(parents=True)
-        (root / ".nv-meta/split.yaml").write_text(
-            yaml.safe_dump({"split_parts": {"train": ["bad.tar"]}, "exclude": []}))
-        document = json.loads(json.dumps(self.docs[0]))
-        document["tasks"]["metadata"]["image_sha256"] = "0" * 64
-        with tarfile.open(root / "bad.tar", "w") as archive:
-            archive.add(self.pages / "p00.png", arcname="p00.png")
-            payload = json.dumps(document).encode()
-            member = tarfile.TarInfo("p00.json")
-            member.size = len(payload)
-            archive.addfile(member, io.BytesIO(payload))
-        with self.assertRaisesRegex(ValueError, "image checksum mismatch"):
-            build_index(root, root / "index.sqlite", self.catalog_path)
-        self.assertFalse((root / "index.sqlite").exists())
+    def test_boundaries_gaps_duplicates_and_chapters(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from data.comic_stream import consecutive_pages
+        first, second = self.page(0), self.page(1)
+        self.assertTrue(consecutive_pages(first, second))
+        for changes in ({"position": 1}, {"position": 9}, {"group": "other"}):
+            document = deepcopy(second.document)
+            document["tasks"]["multi_page"]["order"].update(changes)
+            self.assertFalse(consecutive_pages(first, replace(second, document=document)))
+        self.assertFalse(consecutive_pages(first, self.page(1, "b.tar")))
+
+    def test_packing_keeps_page_order(self):
+        from types import SimpleNamespace
+        encoder = self.encoder()
+        encoder.row_length = 10
+        encoder.rows = 1
+        samples = [SimpleNamespace(length=n, key=i) for i, n in enumerate([6, 2, 8, 1, 4])]
+        groups = encoder.select_samples_to_pack(samples)
+        self.assertEqual([[s.key for s in g] for g in groups], [[0, 1], [2, 3], [4]])
+
+    def test_shuffled_tars_keep_internal_order(self):
+        from megatron.energon import BaseWebdatasetFactory, WorkerConfig, get_train_dataset, get_loader
+        from megatron.energon.errors import reraise_exception
+        from data.comic_encoder import ComicBatchEncoder
+
+        class UnpackedEncoder(ComicBatchEncoder):
+            def build_batch(self, dataset, **kwargs):
+                return dataset
+
+        BaseWebdatasetFactory.prepare_dataset(
+            self.root, [n for v in self.splits.values() for n in v],
+            split_parts_ratio=[("train", 1.)], shuffle_seed=None, workers=1)
+        (self.root / ".nv-meta/split.yaml").write_text(
+            yaml.safe_dump({"split_parts": self.splits, "exclude": []}))
+        (self.root / ".nv-meta/dataset.yaml").write_text(yaml.safe_dump({
+            "__module__": "megatron.energon", "__class__": "CrudeWebdataset",
+            "subflavors": {"type_dataset": "comics"}}))
+        orders = set()
+        for seed in range(6):
+            data = self.encoder(multi=0).data_args
+            encoder = UnpackedEncoder(FakeProcessor(), 8192, data.microbatch_tokens,
+                                      image_token_id=10, video_token_id=-1,
+                                      spatial_merge_size=2, data_args=data)
+            worker = WorkerConfig(rank=0, world_size=1, num_workers=0, seed_offset=seed,
+                                  global_error_handler=reraise_exception)
+            dataset = get_train_dataset(self.root, batch_size=1, repeat=False,
+                                        shuffle_buffer_size=0, max_samples_per_sequence=1,
+                                        parallel_shard_iters=16,
+                                        worker_config=worker, task_encoder=encoder)
+            keys = [sample.__key__.split("/")[-1] for sample in get_loader(dataset)]
+            self.assertIn(keys, [["p00", "p01", "p02", "p03", "p04", "p05"],
+                                 ["p03", "p04", "p05", "p00", "p01", "p02"]])
+            orders.add(tuple(keys))
+        self.assertEqual(len(orders), 2)
+        with self.assertRaisesRegex(ValueError, "shuffle_buffer_size=0"):
+            get_train_dataset(self.root, batch_size=1, repeat=False, shuffle_buffer_size=4,
+                              max_samples_per_sequence=None, worker_config=worker,
+                              task_encoder=encoder)
+
+    def test_three_formats_preserve_canonical_answer(self):
+        for output in ("A door opens.", [1, {"bbox": [0, 1, 2, 3]}], {"count": 4}):
+            task = {"instruction": "Answer.", "output": output}
+            normal = messages_for(task, 1, "normal")[1]["content"][0]["text"]
+            self.assertEqual(normal if isinstance(output, str) else json.loads(normal), output)
+            as_list = messages_for(task, 1, "list")[1]["content"][0]["text"]
+            as_dict = messages_for(task, 1, "dictionary")[1]["content"][0]["text"]
+            self.assertEqual(json.loads(as_list), [output])
+            self.assertEqual(json.loads(as_dict), {"answer": output})
+
+    def test_rolling_refills_after_two_pages(self):
+        # One synthetic TAR/chapter of six pages. Fixed blocks would yield 2,1,2,1.
+        pages = [self.page(i, "a.tar") for i in range(6)]
+        got = list(self.encoder(multi=1, three=0).inspect_stream(pages))
+        self.assertEqual([keys for _, _, keys in got],
+                         [["p00", "p01"], ["p02", "p03"], ["p04", "p05"]])
+
+    def test_sampling_targets_and_disabled_formats(self):
+        from collections import Counter
+        selector = TaskSelector(self.catalog, FakeTokenizer(), seq_len=8192)
+        rng = random.Random(7)
+        counts = Counter(selector.select(self.docs[:3], rng)[0]["requested_pages"] for _ in range(400))
+        for pages, target in [(1, .7), (2, .15), (3, .15)]:
+            self.assertAlmostEqual(counts[pages] / 400, target, delta=.07)
+        for invalid in [(0., 0., 0.), (.7, .2, .2), (float("nan"), .15, .15)]:
+            with self.assertRaises(ValueError):
+                TaskSelector(self.catalog, FakeTokenizer(), seq_len=8192, page_probabilities=invalid)
+        encoder = self.encoder(multi=0)
+        encoder.data_args.comic_format_weights = {"normal": 0., "list": 1., "dictionary": 0.}
+        for seed in range(5):
+            cooked, task, _ = encoder.make_sample(self.page(0), seed=seed)
+            self.assertEqual(task["answer_format"], "list")
+            self.assertEqual(json.loads(cooked.messages[1]["content"][0]["text"]), [task["output"]])
+
+    def test_task_and_context_weight_controls(self):
+        singles = {f for families in self.docs[0]["tasks"]["context_index"].values() for f in families}
+        selected_family = sorted(singles)[0]
+        cap = next(int(cap) for cap, families in self.docs[0]["tasks"]["context_index"].items()
+                   if selected_family in families)
+        selector = TaskSelector(self.catalog, FakeTokenizer(), seq_len=28672,
+                                page_probabilities=(1, 0, 0),
+                                family_weights={f: float(f == selected_family) for f in singles},
+                                context_weights={cap: 1.})
+        for seed in range(10):
+            task, count, _ = selector.select(self.docs[:3], random.Random(seed))
+            self.assertEqual(task["family"], selected_family)
+            self.assertEqual(task["context_bucket"], cap)
+            self.assertEqual(count, 1)
+
+    def test_28672_row_packing_and_format_metadata(self):
+        from data.task_encoder_factory import build_task_encoder
+        data = self.encoder().data_args
+        data.seq_len = 28672
+        encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
+                                       video_token_id=-1, spatial_merge_size=2)
+        sample, _, _ = encoder.encode_window([self.page(i) for i in range(3)], 12)
+        batch = encoder.pack_selected_samples([sample])
+        self.assertEqual(batch["input"].numel(), 28672)
+        self.assertEqual(batch["comic_records"][0]["format"], sample.comic["format"])
+        self.assertTrue((batch["labels"][sample.length:] == -100).all())
+
+    def test_usage_percentages_are_global_and_survive_resume(self):
+        from train.comic_metrics import ComicMetrics
+
+        axes = ["family/detection", "pages/2", "context/20480", "format/list",
+                "requested_pages/2", "requested_context/20480"]
+        first = {"total": {"examples": 10, **dict.fromkeys(axes, 10)},
+                 "window": {"examples": 2, **dict.fromkeys(axes, 2)}}
+        second = {"total": {"examples": 90, **dict.fromkeys(axes, 30)},
+                  "window": {"examples": 8, **dict.fromkeys(axes, 3)}}
+        restored = ComicMetrics()
+        restored.load_state_dict(json.loads(json.dumps(first)))
+        metrics = ComicMetrics.combine([restored.state_dict(), second])
+        for axis in axes:
+            self.assertEqual(metrics[f"data/total/{axis}"], 40)
+            self.assertEqual(metrics[f"data/percent/{axis}"], 40.)
+            self.assertEqual(metrics[f"data/window/{axis}"], 5)
+            self.assertEqual(metrics[f"data/window_percent/{axis}"], 50.)
+            self.assertEqual(metrics[f"sampling/observed/{axis}"], .5)
+        restored.window.clear()
+        empty_window = ComicMetrics.combine([restored.state_dict()])
+        self.assertEqual(empty_window["data/percent/pages/2"], 100.)
+        self.assertEqual(empty_window["data/window_percent/pages/2"], 0.)
+
+    def test_consumed_metrics_and_weighted_validation(self):
+        from train.comic_metrics import ComicMetrics, validation_metrics
+        encoder = self.encoder(multi=1, three=1)
+        encoded, count, _ = encoder.encode_window([self.page(i) for i in range(3)], 42)
+        self.assertEqual(count, 3)
+        self.assertEqual(encoded.comic["vision_tokens"] + encoded.comic["text_tokens"], encoded.length)
+        first = ComicMetrics()
+        first.add([encoded.comic], 8192)
+        state = json.loads(json.dumps(first.state_dict()))
+        restored = ComicMetrics()
+        restored.load_state_dict(state)
+        self.assertEqual(restored.state_dict(), state)
+        metrics = ComicMetrics.combine([state, state])
+        self.assertEqual(metrics["data/total/examples"], 2)
+        self.assertEqual(metrics["data/total/page_pairs"], 6)
+        self.assertEqual(metrics["data/total/tokens"], encoded.length * 2)
+        self.assertEqual(metrics["data/total/padding_tokens"], (8192 - encoded.length) * 2)
+        stats = validation_metrics([{"family/counting": [10., 5., 3., 1.]},
+                                    {"family/counting": [30., 10., 2., 1.]}])
+        self.assertAlmostEqual(stats["val/family/counting/loss"], 40/15)
+        self.assertAlmostEqual(stats["val/family/counting/teacher_forced_token_accuracy"], 5/15)
 
     def test_one_two_three_pages_and_fixed_selection(self):
         for pages in (1, 2, 3):
@@ -194,25 +351,6 @@ class ComicsTests(unittest.TestCase):
             {"bbox": [100, 100, 500, 500], "hex": "#ff0000", "color": "red"}]})
         self.assertNotEqual(drawn.getpixel((8, 10)), original.getpixel((8, 10)))
 
-    def test_gap_and_duplicate_positions_stop_windows(self):
-        import sqlite3
-        import shutil
-
-        path = self.root / "altered.sqlite"
-        shutil.copy2(self.index_path, path)
-        with closing(sqlite3.connect(path)) as db:
-            db.execute("UPDATE pages SET position=99 WHERE key='p01'")
-            db.commit()
-        index = ComicIndex(self.root, path, self.catalog.sha256)
-        self.assertEqual(len(index.window("p00", "train")), 1)
-        index.close()
-        with closing(sqlite3.connect(path)) as db:
-            db.execute("UPDATE pages SET position=1 WHERE key='p01'")
-            db.commit()
-        index = ComicIndex(self.root, path, self.catalog.sha256)
-        self.assertEqual(len(index.window("p00", "train")), 1)
-        index.close()
-
     def test_encoder_image_order_and_assistant_labels(self):
         from data.comic_encoder import ComicPage
         from data.task_encoder_factory import build_task_encoder
@@ -220,8 +358,8 @@ class ComicsTests(unittest.TestCase):
         from megatron.energon.source_info import SourceInfo
 
         data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
-                    comic_index=str(self.index_path), seq_len=8192, comic_multi_probability=1,
-                    comic_three_probability=1, comic_log_every=0)
+                    seq_len=8192, comic_single_page_probability=0,
+                    comic_double_page_probability=0, comic_triple_page_probability=1, comic_log_every=0)
         encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
                                        video_token_id=-1, spatial_merge_size=2, split="val")
         page = ComicPage(__key__="p06", __restore_key__=("synthetic", 6),
@@ -229,7 +367,9 @@ class ComicsTests(unittest.TestCase):
                                                  shard_name="v.tar", file_names=("p06.png", "p06.json")),),
                          __subflavors__={"type_dataset": "comics"},
                          document=self.docs[6], image=Image.new("RGB", (80, 100), "white"))
-        cooked, task, keys = encoder.make_sample(page)
+        from dataclasses import replace
+        pages = [replace(page, __key__=f"p{i:02d}", document=self.docs[i]) for i in range(6, 9)]
+        cooked, task, keys = encoder.make_sample(pages)
         self.assertEqual(keys, ["p06", "p07", "p08"])
         self.assertEqual(cooked.__restore_key__, page.__restore_key__)
         self.assertEqual(len(cooked.__sources__), 3)
@@ -239,7 +379,6 @@ class ComicsTests(unittest.TestCase):
         assistant_start = next(i for i in range(len(ids) - 2) if ids[i:i+3] == [1, 2, 3]) + 3
         self.assertTrue((encoded.labels[:assistant_start-1] == -100).all())
         self.assertTrue((encoded.labels[assistant_start-1:-1] != -100).all())
-        encoder._index.close()
 
     def test_validation_chunked_loss(self):
         from train.validation import chunked_eval_loss
@@ -254,6 +393,8 @@ class ComicsTests(unittest.TestCase):
                                                      reduction="sum")
         self.assertTrue(torch.allclose(loss, expected))
         self.assertTrue(all(p.grad is None for p in head.parameters()))
+        _, correct = chunked_eval_loss(hidden, labels, head, 4, return_correct=True)
+        self.assertEqual(int(correct), int(((head(hidden).argmax(-1) == labels) & (labels != -100)).sum()))
 
     def test_real_energon_resume_replays_multipage_packed_batches(self):
         from megatron.energon import BaseWebdatasetFactory, WorkerConfig, get_train_dataset, get_savable_loader
@@ -270,8 +411,8 @@ class ComicsTests(unittest.TestCase):
             "__module__": "megatron.energon", "__class__": "CrudeWebdataset",
             "subflavors": {"type_dataset": "comics"}}))
         data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
-                    comic_index=str(self.index_path), seq_len=8192, comic_multi_probability=.8,
-                    comic_three_probability=.5, comic_log_every=0)
+                    seq_len=8192, comic_single_page_probability=.2,
+                    comic_double_page_probability=.4, comic_triple_page_probability=.4, comic_log_every=0)
 
         def loader(workers=0):
             encoder, extra = build_task_encoder(data, FakeProcessor(), image_token_id=10,
@@ -279,7 +420,7 @@ class ComicsTests(unittest.TestCase):
             worker = WorkerConfig(rank=0, world_size=1, num_workers=workers, seed_offset=42,
                                   global_error_handler=reraise_exception)
             dataset = get_train_dataset(
-                str(self.root), batch_size=1, repeat=True, shuffle_buffer_size=4,
+                str(self.root), batch_size=1, repeat=True, shuffle_buffer_size=0,
                 max_samples_per_sequence=3, packing_buffer_size=3,
                 task_encoder=encoder, worker_config=worker)
             return get_savable_loader(dataset), encoder
@@ -307,22 +448,20 @@ class ComicsTests(unittest.TestCase):
                     for active in (first, second):
                         if getattr(active, "_iterator", None) is not None:
                             active._iterator._shutdown_workers()
-                    for enc in (enc1, enc2):
-                        if enc._index is not None:
-                            enc._index.close()
 
     def test_resume_contract_rejects_sampling_changes(self):
         from data.comic_contract import contract, validate_contract
         from train.config import Training
 
-        data = Data(comic_root=str(self.root), comic_index=str(self.index_path),
+        data = Data(comic_root=str(self.root),
                     comic_catalog=str(self.catalog_path), seq_len=8192)
         training = Training(chat_template="assets/chat_template_sft.jinja")
         expected = contract(data, training, 1)
         path = self.root / "contract.json"
         path.write_text(json.dumps(expected))
         validate_contract(path, expected)
-        data.comic_multi_probability = .9
+        data.comic_single_page_probability = .6
+        data.comic_double_page_probability = .25
         with self.assertRaisesRegex(ValueError, "contract changed"):
             validate_contract(path, contract(data, training, 1))
 
@@ -339,7 +478,10 @@ class ComicsTests(unittest.TestCase):
             setattr(config, section, cls(**values))
         self.assertTrue(config.model.use_model_dir_config)
         self.assertFalse(config.training.random_init)
-        self.assertGreater(config.data.comic_multi_probability, 0)
+        self.assertEqual(config.data.comic_single_page_probability, .7)
+        self.assertEqual(config.data.seq_len, 28672)
+        self.assertEqual(config.training.data_parallel, "ddp")
+        self.assertEqual(config.data.comic_context_weights, {4096: .1, 8192: .15, 12288: .5, 20480: .15, 28672: .1})
         TaskSelector(self.catalog, FakeTokenizer(), seq_len=config.data.seq_len,
                      context_weights=config.data.comic_context_weights,
                      family_weights=config.data.comic_family_weights)
@@ -387,8 +529,8 @@ class ComicsTests(unittest.TestCase):
         outputs = []
         for _ in range(2):
             data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
-                        comic_index=str(self.index_path), seq_len=8192, comic_multi_probability=1,
-                        comic_three_probability=1, comic_log_every=0)
+                        seq_len=8192, comic_single_page_probability=0,
+                        comic_double_page_probability=0, comic_triple_page_probability=1, comic_log_every=0)
             encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
                                             video_token_id=-1, spatial_merge_size=2, split="val")
             dataset = get_val_dataset(
@@ -397,8 +539,7 @@ class ComicsTests(unittest.TestCase):
                                            global_error_handler=reraise_exception),
                 task_encoder=encoder)
             outputs.append(list(get_loader(dataset)))
-            encoder._index.close()
-        self.assertEqual(len(outputs[0]), 3)
+        self.assertEqual(len(outputs[0]), 1)
         for a, b in zip(*outputs):
             for key in ("input", "labels", "positions", "grid_thw"):
                 self.assertTrue(torch.equal(a[key], b[key]), key)

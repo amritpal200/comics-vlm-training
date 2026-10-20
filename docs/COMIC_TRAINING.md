@@ -3,15 +3,24 @@
 This is the first debugging integration, not a production throughput claim.
 It supports **single-page, two-page, and three-page tasks**. Local runs are for
 inspection/debugging; main training belongs on MN5. All commands below are
-user-run. No model training, real dataset index build, or environment installation
+user-run. No model training or environment installation
 was performed by the implementation agent.
 
 ## What goes into the model
 
 Complete TAR JSONs and the frozen catalog are required. The loader resolves a
 selected recipe lazily and constructs `instruction + input` as the user prompt.
-Only the canonical output is the assistant target. The default answer is a JSON
-value; `comic_answer_format="wrapped"` requests `{"answer": value}` instead.
+The canonical output is serialized as the assistant target. The default
+`comic_answer_format="mixed"` samples these three lossless formats with equal
+weights (change `[data.comic_format_weights]` to change the mix):
+
+- `normal`: plain text for string answers; canonical JSON for structured answers.
+- `list`: `[canonical_answer]`, including a nested list if the canonical answer is a list.
+- `dictionary`: `{"answer": canonical_answer}`.
+
+The prompt explicitly requests the selected format. Set `comic_answer_format`
+to one of these names to force it. Legacy `json` and `wrapped` remain accepted.
+Final processor token counts, after formatting, enforce the sequence limit.
 No new vocabulary entries are added. Saved `$ref`/`$box` operators are resolved,
 not sent as model tokens. Literal reference formatting such as `<bbox>` in an
 existing recipe stays ordinary text in the existing tokenizer.
@@ -20,39 +29,54 @@ Reference outlines and masks are applied to image copies. Target boxes and
 provenance never enter the prompt. Full-image resizing preserves normalized
 0–1000 coordinates; the comic encoder rejects extreme aspect ratios that would
 require padding. Original image dimensions must match prepared task metadata.
+The adapter caps the longest side at 1024 pixels, preserving aspect ratio; it
+never forces a square. Qwen's processor subsequently rounds to its patch grid
+and may upscale small images to its minimum pixel budget. Its requested maximum
+pixel budget is 1,048,576. Saved previews are before this final processor resize.
 
 ## Multipage sampling and restoration
 
-`comic_data.py index` builds an auxiliary SQLite sequence index, containing
-sample keys, split membership, original sequence positions and TAR member
-offsets. It reads JSONs, verifies their source/catalog hashes and references,
-and checks image bytes against stored image hashes when present,
-but does not modify TARs or expand all question variants. This is a new index
-for the trainer, separate from Energon's `.nv-meta/index.sqlite`.
+Comic training reads pages sequentially from each TAR. Training shuffles TAR
+order, disables page shuffle buffers and shard interleaving, and preserves arrival
+order during packing. Energon may partition a TAR into contiguous worker/rank
+ranges; each range remains ordered, and workers can advance independently.
 
-Energon distributes/shuffles **anchor pages**. An anchor looks up at most its next
-two original positions in the same sequence and split. Neighbours are fetched
-by direct byte offsets; there is no per-sample TAR scan or chapter-sized buffer.
-This works across TAR/worker boundaries without grouping arbitrary shuffled pages.
-Duplicate positions, missing positions, chapter boundaries and split boundaries
-stop a window. Gap-tolerant selection is not implemented.
+The adapter uses a rolling buffer of at most three pages. After selecting an
+example it consumes only its selected pages and refills the buffer. Thus two-page
+selection can produce pages 1+2, 3+4, 5+6 without forced single-page block tails.
+Groups stop at TAR/dataset boundaries, chapter changes, gaps or duplicate positions;
+they never cross worker/rank ranges. Oversized/unavailable tasks can be skipped.
+Normal reading does not reopen pages as overlapping context; checkpoint restore
+may reread buffered pages by their Energon restore keys.
 
-This deliberately differs from ComicMaestro's disjoint streaming `iter_samples`:
-every anchor can emit a task, and its neighbours may also appear as other
-anchors/context. Probabilities refer to anchor selections, not unique page
-coverage or token percentages. Defaults are 20% multipage attempts, with a
-50% preference for three pages when three are available. Short chapters,
-disabled tasks and context filtering change the observed ratio.
+The three explicit probabilities must be nonnegative and sum to one:
 
-Training uses Energon's restorable per-sample random seed. Validation uses a
-stable hash of split, sample key and `val_seed`; it never consumes the training
-task RNG. Read-only SQLite/catalog resources are loaded once per worker.
-Restore keys stay attached to the anchor and neighbour provenance is retained.
-Keep dataset, index, catalog, worker/rank layout and sampling configuration
-unchanged for an exact loader resume.
-Comic runs save a `comic_contract.json` beside each checkpoint and reject
-incompatible data/sampling/layout changes at resume. Checkpoint and loader-state
-errors are fatal for comic runs rather than silently restarting the data stream.
+```toml
+[data]
+comic_single_page_probability = 0.70
+comic_double_page_probability = 0.15
+comic_triple_page_probability = 0.15
+```
+
+These target example counts, not fractions of pages or tokens. Boundary and task
+availability fallbacks still affect the achieved mixture; both requested and
+accepted page counts are logged. No page shuffle or length-based packing reorder
+is applied.
+
+There is no additional comic SQLite index and no index-building command.
+Existing Energon metadata (`.nv-meta`, `.tar.idx`) remains required. Catalog and
+annotation consistency is checked as pages are consumed; there is no full-dataset
+image-byte checksum scan before training.
+
+Training seeds each selection from its worker seed and checkpointed selection
+counter. Validation uses a stable hash of split, sample key and `val_seed`.
+Energon checkpoints the lookahead buffer's input keys and the selection counter;
+restoring an encoded sample uses its saved input keys and task seed. Keep dataset,
+catalog, worker/rank layout and sampling configuration unchanged for exact resume.
+The version-3 `comic_contract.json` rejects checkpoints from older indexed or
+fixed-block loaders. Dataset identity uses split membership and TAR sizes/mtimes.
+Per-rank metric counters are saved beside loader state and restored on resume.
+Checkpoint and loader-state errors are fatal for comic runs.
 
 Family probabilities come from `context_index`, not the known incorrect
 `family_recipe_indices` shared-prefix field. Zero-weight buckets/families are
@@ -61,9 +85,78 @@ so the catalog's preparation-machine tokenizer path need not exist on MN5.
 The catalog itself is not changed. Exact processor lengths are still checked.
 An oversized selected example is skipped, never truncated.
 
-Worker logs include available/selected/encoded page counts, selected task
-families, fallback and skip counts. These are diagnostic worker-local counters,
-not checkpointed global statistics.
+## Task/context controls and W&B metrics
+
+`[data.comic_family_weights]` controls task **families**, not individual question
+templates. Unlisted families have weight 1; zero disables a family. Single-page
+selection first chooses an eligible context bucket, then a family with these
+weights, then an eligible recipe/wording. Multipage selection makes bounded
+attempts to match the requested bucket and may fall back to another enabled
+bucket. Weights are conditional on available tasks, not exact global frequencies.
+
+The main/debug config now uses 28,672-token packed rows and the original catalog
+context weights, fixed throughout training:
+
+```toml
+[data.comic_context_weights]
+4096 = 0.10
+8192 = 0.15
+12288 = 0.50
+20480 = 0.15
+28672 = 0.10
+```
+
+Buckets use context estimates, not a required output length. Formatting and image
+processing can change the exact count, which is checked afterward. Smaller tasks
+can be packed together in a row. The catalog itself is not modified.
+
+Automatic validation-driven sampling is **deferred**. Its prerequisite per-family
+validation metrics are implemented, but eight debug batches per rank are not a
+balanced evaluation of every task. Safely adapting weights also requires versioned
+updates across prefetched workers and checkpoint replay. No probability changes
+silently during a run; `sampling/adaptive_enabled` is zero.
+
+Every `comic_metrics_interval=10` steps (and the final configured step), W&B adds:
+
+- `data/total/*`: cumulative examples, page-image/annotation pairs consumed,
+  nonpadding tokens, vision placeholder tokens, text/control tokens, supervised
+  answer tokens, padding tokens, and per-family/format/context/page-count counts.
+  Pair counts include repeated presentations; these are not unique-page counts.
+- `data/window/*`: those counts since the previous metric snapshot.
+- `data/percent/*`: cumulative usage percentages on a 0–100 scale, with all
+  consumed training examples as the denominator. `data/window_percent/*` gives
+  percentages since the previous metric snapshot. Both cover task families,
+  page counts, context buckets, answer formats, and requested page/context counts.
+  Counts are summed across ranks before dividing; counters persist across resume.
+  For example, `data/total/family/detection=10000` and
+  `data/percent/family/detection=25` mean detection was used in 10,000 of 40,000
+  examples. `pages/2` counts double-page examples; `context/20480` counts examples
+  in the estimated 20K context bucket, not examples with exactly 20,480 tokens.
+  Each dimension has its own distribution: one example contributes to a task,
+  a page count, a context bucket, and a format. Do not add counts across dimensions.
+- `sampling/observed/*`: achieved window frequencies; `sampling/target/*` records
+  configured page/context/format targets; `sampling/task_weight/*` records family
+  weights (unlisted/observed families use 1). Initial settings are also in run config.
+- Fallback and skip counters. Skip events are carried into the next accepted
+  example in that worker; terminal skips with no following example are not included.
+- `gpu/rank_N/*`: memory allocated/reserved/peak for each rank, plus utilization,
+  temperature and power if NVML is available. An availability flag distinguishes
+  missing telemetry from zero utilization.
+
+Counts originate from batches consumed by the trainer, never worker prefetch.
+Metrics are summed across data-parallel ranks and written by the logging rank.
+Vision tokens mean expanded image placeholders seen by the language model,
+not raw vision-encoder patches; text counts include chat/control tokens. This
+preserves `nonpadding_tokens = vision_tokens + text_tokens`.
+
+Existing loss/LR/gradient norm/throughput/timing/packing/memory plots remain.
+Validation now logs loss, supervised token count, example count and
+**teacher-forced token accuracy**, broken down by task family, context bucket,
+page count and answer format. Token accuracy is not generated-answer accuracy,
+IoU, OCR CER or semantic caption quality; generation-based task metrics remain
+future work. Only groups encountered in the fixed bounded prefix are reported.
+Train/validation metrics at the same optimizer step share the W&B history row.
+All logs remain offline on MN5 and can be synchronized manually afterward.
 
 ## 1. Install the candidate local environment
 
@@ -95,9 +188,14 @@ or the full package's Python 3.11 restriction. Synthetic checks exercise those
 modules on Python 3.13; production compatibility still needs the checks below.
 Do not install `comic-maestro` alongside this data wheel (same import namespace).
 
-Setup refuses an existing environment. If interrupted after environment creation,
-inspect the failure; resume the printed compile/sync/install steps manually or
-choose a fresh `COMIC_ENV`. It does not automatically delete/recreate anything.
+Setup uses uv's `--torch-backend cu130` for PyTorch packages and PyPI for ordinary
+dependencies. This avoids older packages on the PyTorch index shadowing PyPI.
+
+Setup refuses an existing environment unless explicitly resumed. After a failed
+installation, retry with `bash scripts/setup_comics.sh --resume`. This checks that
+the existing environment uses Python 3.13, then repeats dependency resolution,
+sync, and data-wheel installation. Sync reconciles installed packages to the
+resolved requirements; the environment is not deleted or recreated.
 
 Check imports/config first; then use an allocated local GPU for the tiny kernel
 check. This does not load model weights:
@@ -114,35 +212,15 @@ The CUDA check covers convolution, not the whole GDN/model/distributed path.
 CUDA kernels may still JIT-compile with `compile=false`; the allocated node must
 have the compatible CUDA toolkit available, including `nvcc` where required.
 
-## 2. Build the sequence index (CPU, user-run)
+The current mixed-source split intentionally permits series overlap for debugging;
+validation/test results are pipeline diagnostics, not unbiased generalization scores.
+When adding TARs or changing splits, update Energon metadata between runs. The
+original preparation tool's series-disjoint guard still applies to this deliberately
+overlapping debug split. No comic sequence-index rebuild is needed.
 
-```bash
-"$COMIC_ENV/bin/python" utils/comic_data.py index \
-  --root /data/151-3/comics/prova_energonWebdataset \
-  --catalog /data/151-3/comics/task_catalog/task_catalog_v1.json \
-  --output /data/151-3/comics/prova_energonWebdataset/comic_sequences.sqlite
-```
+## 2. Inspect actual model inputs (CPU, bounded)
 
-This scans the 16 example TARs, including image bytes for hash checks.
-Missing/stale task recipes are fatal:
-having Magi/Qwen annotations alone is insufficient. Failures leave the old index
-intact; an interrupted build can leave a temporary `.comic-index-*` file.
-Rerun from the start. `--overwrite` explicitly replaces a completed index.
-
-The current mixed-source split intentionally permits series overlap for debugging.
-The sequence index nevertheless prevents multipage windows crossing splits.
-Validation/test results on this dataset are pipeline diagnostics, not unbiased
-generalization scores.
-
-When adding TARs or changing splits: update Energon metadata first, then rebuild
-this index **between runs**. The original preparation tool's series-disjoint
-guard still applies; it will reject the deliberately overlapping debug split.
-Do not use its `--overwrite --split-file` command on this debug split expecting
-it to waive that guard. The already-prepared split metadata can be used directly.
-
-## 3. Inspect actual model inputs (CPU, bounded)
-
-Run all three commands. Each examines at most 200 anchors, writes 12 accepted
+Run all three commands. Each examines at most 200 input pages, writes 12 accepted
 examples (or fewer if unavailable), and prints skips/fallback counts:
 
 ```bash
@@ -170,7 +248,7 @@ The synthetic suite needs no model snapshot or CUDA:
 "$COMIC_ENV/bin/python" -m unittest discover -s models/tests -p test_comic_training.py -v
 ```
 
-## 4. Local 20-step debugging run (user-run)
+## 3. Local 20-step debugging run (user-run)
 
 On an allocated GPU, choose the GPU IDs explicitly:
 
@@ -178,7 +256,7 @@ On an allocated GPU, choose the GPU IDs explicitly:
 CUDA_VISIBLE_DEVICES=0 NGPUS=1 bash scripts/comic_train.sh
 ```
 
-Default: pretrained Qwen3.5-2B, full parameter training, FSDP TP=1, 8192-token
+Default: pretrained Qwen3.5-2B, full parameter training, DDP TP=1, 28,672-token
 packed rows, activation checkpointing, bf16 master weights with stochastic-round
 AdamW, compile disabled. All three page counts are enabled. Hardware memory
 fit and training correctness remain unverified until this run.
@@ -188,7 +266,7 @@ Validation runs every 10 steps on a fixed prefix of 8 batches per data rank,
 using assistant-token-weighted loss. It is a bounded debug measurement, not a
 full validation pass. It uses the `val` split only; test data is untouched.
 Periodic validation currently requires TP=1. All DP ranks stop at the shortest
-available validation prefix so FSDP collectives stay aligned.
+available validation prefix so distributed collectives stay aligned.
 
 To test resume from step 10 without changing the dataset, worker count or original
 20-step scheduler horizon:
@@ -213,7 +291,7 @@ After a successful run, export explicitly (no automatic post-training export):
   /data/151-3/comics/training_runs/qwen3_5_2b_debug/hf-step-20
 ```
 
-## 5. Offline MN5 handoff
+## 4. Offline MN5 handoff
 
 Target supplied by the user: x86_64, RHEL 9.6/glibc 2.34, four H100 GPUs reporting
 65,247 MiB each, driver 595.91.07. CUDA 13.2 and GCC 13.2 modules are available.
@@ -240,10 +318,10 @@ Transfer manually:
 - `training_env_bundle/offline/` (includes data-only ComicMaestro wheel).
 - Full model snapshot, including config, tokenizer, processor and safetensors.
 - Frozen catalog and full dataset directory including hidden `.nv-meta`, `.tar.idx`,
-  `energon_metadataset.yaml`, splits and `comic_sequences.sqlite`.
+  `energon_metadataset.yaml` and splits.
 
-Preserve TAR mtimes (`rsync -a`); otherwise rebuild the comic index on MN5.
-Never rebuild/modify an index or dataset while a trainer is using it. Keep the
+Preserve TAR mtimes (`rsync -a`) when transferring data for checkpoint resume.
+Never modify a dataset while a trainer is using it. Keep the
 transferred Python runtime at its install path after creating the MN5 environment.
 
 On MN5:

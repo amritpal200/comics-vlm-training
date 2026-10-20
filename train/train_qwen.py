@@ -220,7 +220,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             batch_size=1,
             repeat=self.data_args.repeat,
             shuffle_buffer_size=self.data_args.shuffle_buffer_size,
-            max_samples_per_sequence=self.data_args.max_samples_per_sequence,
+            max_samples_per_sequence=(None if self.data_args.comic_catalog
+                                      else self.data_args.max_samples_per_sequence),
             task_encoder=task_encoder,
             worker_config=worker_config,
             **extra_ds_kwargs,
@@ -246,6 +247,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
 
         # host-side already: it comes from a tensor *shape*, not device memory
         self.samples_since_last_log = 0
+        from train.comic_metrics import ComicMetrics
+        self.comic_metrics = ComicMetrics() if self.comic_contract is not None else None
 
         # Deferred logging -- see `_stage_log` / `_flush_log`.
         self._log_host = torch.zeros(_LOG_SLOTS, dtype=torch.float64).pin_memory()
@@ -448,6 +451,12 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 self.if_log_rank(),
                 strict=self.comic_contract is not None,
             )
+        if self.comic_metrics is not None and self.is_data_leader:
+            destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
+            metric_path = destination / f"comic_metrics_rank{self.data_rank}.json"
+            temporary = metric_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(self.comic_metrics.state_dict(), sort_keys=True))
+            temporary.replace(metric_path)
         if self.comic_contract is not None and self.rank() == 0:
             destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
             temporary = destination / "comic_contract.json.tmp"
@@ -484,6 +493,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.tokens_seen.fill_(loaded['tokens_seen'])
         self.tokens_seen_assistant.fill_(loaded['tokens_seen_assistant'])
         self.global_step = loaded['step']
+        if self.comic_metrics is not None:
+            metric_path = Path(ckpt_dir) / f"checkpoint-step-{step_num}/comic_metrics_rank{self.data_rank}.json"
+            self.comic_metrics.load_state_dict(json.loads(metric_path.read_text()))
         self.optimizer = loaded['optimizer']
         self.scheduler = loaded['scheduler']
 
@@ -518,6 +530,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             except StopIteration:
                 return
 
+            records = batch.pop("comic_records", None)
+            if records is not None:
+                self.comic_metrics.add(records, batch["input"].numel())
             ntokens = batch.pop("num_tokens")
             self.samples_since_last_log += batch.pop("num_samples")
             if self._batch_log is not None:
@@ -685,6 +700,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         if hasattr(grad_norm, "full_tensor"):
             grad_norm = grad_norm.full_tensor()
 
+        from train.comic_metrics import training_snapshot
+        comic_metrics = training_snapshot(self)
+
         # every rank ran the collectives above; only the log rank reads values
         if not self.if_log_rank():
             return
@@ -703,6 +721,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
 
         self._log_pending = {
             "step": self.global_step,
+            "comic_metrics": comic_metrics,
             "sections": sections,
             "lr": lr,
             "time_delta": time_delta,
@@ -816,7 +835,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         if rec["gathered"] is not None:
             log_metrics.update(topk_metrics(rec["gathered"], self.wandb_args.top_k))
 
-        wandb.log(log_metrics, step=rec["step"])
+        log_metrics.update(rec.get("comic_metrics", {}))
+        wandb.log(log_metrics, step=rec["step"], commit=False)
 
     def setup_accumulation(self, tpi_multiplier=1.5):
         pattern = generate_accumulation_pattern(tpi_multiplier)
@@ -944,6 +964,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             logger.info("saving final checkpoint...")
 
         self.save_checkpoint()
+        if self.if_log_rank():
+            wandb.finish()
 
         # make sure every rank has finished writing before tearing down NCCL
         torch.distributed.barrier()

@@ -4,12 +4,16 @@ import torch.nn.functional as F
 
 
 @torch.no_grad()
-def chunked_eval_loss(hidden, labels, head, chunks):
+def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False):
     """Token-summed CE without backward or a full sequence-by-vocab allocation."""
     total = hidden.new_zeros((), dtype=torch.float32)
+    correct = hidden.new_zeros((), dtype=torch.int64)
     for states, targets in zip(hidden.chunk(chunks), labels.chunk(chunks)):
-        total += F.cross_entropy(head(states).float(), targets, ignore_index=-100, reduction="sum")
-    return total
+        logits = head(states).float()
+        total += F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum")
+        if return_correct:
+            correct += ((logits.argmax(-1) == targets) & (targets != -100)).sum()
+    return (total, correct) if return_correct else total
 
 
 @torch.no_grad()
@@ -44,12 +48,16 @@ def validate(trainer):
     trainer.model.eval()
     trainer.model._skip_lm_head = True
     completed = 0
+    breakdown = {}
     try:
         for _ in range(args.val_batches):
             batch = next(iterator, None)
             # Every FSDP rank must enter the same number of forwards.
             if not trainer._all_ranks_have_batch(batch is not None):
                 break
+            records = batch.pop("comic_records", None)
+            if records is not None and len(records) != 1:
+                raise ValueError("Per-task validation requires packing_buffer_size=1")
             count = batch.pop("num_valid_tokens")
             samples = batch.pop("num_samples")
             batch.pop("num_tokens")
@@ -62,8 +70,18 @@ def validate(trainer):
                     batch, parallel_dims=trainer.parallel_dims)
                 hidden = trainer.model(inputs, special_tokens={"image_id": trainer.image_token_id},
                                        **extra)
-                loss = chunked_eval_loss(hidden, labels, trainer.model.lm_head,
-                                         trainer.training_args.loss_chunks)
+                loss, correct = chunked_eval_loss(hidden, labels, trainer.model.lm_head,
+                                                   trainer.training_args.loss_chunks,
+                                                   return_correct=True)
+            if records:
+                record = records[0]
+                values = torch.stack((loss.double(), loss.new_tensor(count).double(),
+                                      correct.double(), loss.new_tensor(1).double()))
+                for axis in ("family", "pages", "context", "format"):
+                    key = f"{axis}/{record[axis]}"
+                    if key not in breakdown:
+                        breakdown[key] = torch.zeros_like(values)
+                    breakdown[key] += values
             totals[0] += loss.double()
             totals[1] += count
             totals[2] += samples
@@ -75,13 +93,18 @@ def validate(trainer):
         metrics = {"val/loss": (totals[0] / totals[1]).item(),
                    "val/assistant_tokens": int(totals[1].item()),
                    "val/samples": int(totals[2].item()), "val/batches_per_rank": completed}
+        from train.comic_metrics import validation_metrics
+        local = {key: value.cpu().tolist() for key, value in breakdown.items()}
+        groups = [local]
+        if trainer.dp_mesh is not None:
+            groups = [None] * trainer.dp_size
+            torch.distributed.all_gather_object(groups, local, group=trainer.dp_mesh.get_group())
+        metrics.update(validation_metrics(groups))
         if trainer.if_log_rank():
             logger.info(f"validation step={trainer.global_step}: {metrics}")
-            wandb.log(metrics, step=trainer.global_step)
+            wandb.log(metrics, step=trainer.global_step, commit=False)
         return metrics
     finally:
         trainer.model._skip_lm_head = old_skip
         trainer.model.train(was_training)
-        if getattr(encoder, "_index", None) is not None:
-            encoder._index.close()
         del iterator, loader

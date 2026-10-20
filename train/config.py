@@ -344,6 +344,12 @@ class Training:
 
 @dataclass
 class Data:
+    def __post_init__(self):
+        # TOML table keys are strings; normalize before tyro inspects defaults.
+        self.comic_context_weights = {
+            int(cap): float(weight) for cap, weight in self.comic_context_weights.items()
+        }
+
     # must be an energon dataset. currently only CrudeWebdatasets are expected
     data_path: str = "NULL"
     num_workers: int = 2
@@ -352,12 +358,15 @@ class Data:
     # ComicMaestro adapter. Empty catalog keeps the existing dataset behavior.
     comic_catalog: str = ""
     comic_root: str = ""
-    comic_index: str = ""
-    comic_multi_probability: float = 0.2
-    comic_three_probability: float = 0.5
+    comic_single_page_probability: float = 0.70
+    comic_double_page_probability: float = 0.15
+    comic_triple_page_probability: float = 0.15
     comic_family_weights: dict[str, float] = field(default_factory=dict)
     comic_context_weights: dict[int, float] = field(default_factory=dict)
-    comic_answer_format: str = "json"
+    comic_answer_format: str = "mixed"
+    comic_format_weights: dict[str, float] = field(
+        default_factory=lambda: {"normal": 1., "list": 1., "dictionary": 1.})
+    comic_metrics_interval: int = 10
     comic_max_image_size: int = 1024
     comic_log_every: int = 100
 

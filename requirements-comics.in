@@ -1,6 +1,6 @@
 # Candidate debug stack from the CURRENT native model imports / INSTALL.md.
 # Resolve and freeze on CVC before offline transfer; not a validated lockfile.
-# Torch cu130 index is supplied to uv pip compile by setup_comics.sh.
+# setup_comics.sh routes PyTorch packages with --torch-backend cu130; others use PyPI.
 torch==2.14.0
 torchvision
 transformers==5.16.1

@@ -31,13 +31,15 @@ class ProcessorContextSizer:
 
 
 class TaskSelector:
-    def __init__(self, catalog, tokenizer, *, seq_len, multi_probability=.2,
-                 three_probability=.5, family_weights=None, context_weights=None,
+    def __init__(self, catalog, tokenizer, *, seq_len, page_probabilities=(.70, .15, .15),
+                 family_weights=None, context_weights=None,
                  max_attempts=8):
         from comic_maestro.instructions.context import weights_for
 
-        if not 0 <= multi_probability <= 1 or not 0 <= three_probability <= 1:
-            raise ValueError("Multipage probabilities must be in [0, 1].")
+        if (len(page_probabilities) != 3
+                or any(not math.isfinite(v) or v < 0 for v in page_probabilities)
+                or not math.isclose(sum(page_probabilities), 1., abs_tol=1e-8)):
+            raise ValueError("The three page probabilities must be finite, nonnegative and sum to 1")
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
         self.catalog = catalog
@@ -50,23 +52,23 @@ class TaskSelector:
         self.context_weights = {cap: w for cap, w in configured.items() if cap <= seq_len and w > 0}
         if not self.context_weights:
             raise ValueError("No enabled catalog context bucket fits data.seq_len.")
-        self.multi_probability, self.three_probability = multi_probability, three_probability
+        self.page_probabilities = tuple(page_probabilities)
         self.max_attempts = max_attempts
 
-    def select(self, documents, rng, *, attempt_multi=None):
+    def select(self, documents, rng, *, requested_pages=None):
         from comic_maestro.instructions.compact import CompactResolver
         from comic_maestro.instructions.context import bucket
         from comic_maestro.instructions.multipage import (
             MultiPageResolver, TaskTooLarge, consecutive, weighted_choice,
         )
 
-        attempted_multi = len(documents) >= 2 and (
-            rng.random() < self.multi_probability if attempt_multi is None else attempt_multi
-        )
+        requested = (rng.choices([1, 2, 3], weights=self.page_probabilities)[0]
+                     if requested_pages is None else requested_pages)
+        count = min(requested, len(documents))
+        attempted_multi = count >= 2
         if attempted_multi:
-            count = 3 if len(documents) >= 3 and rng.random() < self.three_probability else 2
             if any(not consecutive(a, b) for a, b in zip(documents[:count], documents[1:count])):
-                raise ValueError("Index returned nonconsecutive pages.")
+                raise ValueError("Sequential group contains nonconsecutive pages.")
             resolver = MultiPageResolver(documents[:count], self.catalog, context_sizer=self.sizer)
             available = {f: choices for f, choices in resolver.available().items()
                          if choices and self.weights.get(f, 1) > 0}
@@ -83,12 +85,12 @@ class TaskSelector:
                     continue
                 cap = bucket(task["estimated_context_tokens"], self.sizer.config)
                 if cap in self.context_weights:
-                    task["context_bucket"] = cap
+                    task.update(context_bucket=cap, requested_pages=requested, requested_context=wanted)
                     fallback = task
                     if cap == wanted:
-                        return task, count, False
+                        return task, count, count != requested
             if fallback is not None:
-                return fallback, count, False
+                return fallback, count, count != requested
         resolver = CompactResolver(documents[0], self.catalog)
         available = {
             int(cap): {f: entries for f, entries in families.items()
@@ -106,9 +108,10 @@ class TaskSelector:
         task = resolver.resolve(recipe, question)
         if task["family"] != family:
             raise ValueError("context_index family does not match resolved recipe")
-        task.update(context_bucket=cap, estimated_context_tokens=length,
+        task.update(context_bucket=cap, requested_pages=requested, requested_context=cap,
+                    estimated_context_tokens=length,
                     recipe_index=recipe, question_index=question)
-        return task, 1, attempted_multi
+        return task, 1, requested != 1
 
 
 def messages_for(task, page_count, answer_format="json"):
@@ -116,10 +119,18 @@ def messages_for(task, page_count, answer_format="json"):
     prompt = task["instruction"]
     if task.get("input"):
         prompt += "\nReference data: " + json.dumps(task["input"], ensure_ascii=False, allow_nan=False)
-    if answer_format == "json":
+    if answer_format == "normal":
+        output = task["output"]
+        prompt += ("\nReturn the answer directly as plain text." if isinstance(output, str)
+                   else "\nReturn the canonical answer as JSON, preserving its structure.")
+        answer = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False, allow_nan=False)
+    elif answer_format == "list":
+        prompt += "\nReturn a JSON list containing the complete canonical answer as its only element."
+        answer = json.dumps([task["output"]], ensure_ascii=False, allow_nan=False)
+    elif answer_format == "json":
         prompt += "\nReturn the answer as a JSON value, without a Markdown code block."
         answer = json.dumps(task["output"], ensure_ascii=False, allow_nan=False)
-    elif answer_format == "wrapped":
+    elif answer_format in ("dictionary", "wrapped"):
         prompt += '\nReturn a JSON object with the single key "answer".'
         answer = json.dumps({"answer": task["output"]}, ensure_ascii=False, allow_nan=False)
     else:

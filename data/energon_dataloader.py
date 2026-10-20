@@ -62,6 +62,7 @@ class PackedSample(Sample):
     pixel_values: torch.Tensor | None
     image_grid_thw: torch.Tensor | None
     length: int
+    comic: dict | None = None
 
 
 class PackedBatchEncoder(TaskEncoder):
