@@ -346,6 +346,25 @@ class Training:
 class Data:
     # must be an energon dataset. currently only CrudeWebdatasets are expected
     data_path: str = "NULL"
+    num_workers: int = 2
+    seed: int = 42
+
+    # ComicMaestro adapter. Empty catalog keeps the existing dataset behavior.
+    comic_catalog: str = ""
+    comic_root: str = ""
+    comic_index: str = ""
+    comic_multi_probability: float = 0.2
+    comic_three_probability: float = 0.5
+    comic_family_weights: dict[str, float] = field(default_factory=dict)
+    comic_context_weights: dict[int, float] = field(default_factory=dict)
+    comic_answer_format: str = "json"
+    comic_max_image_size: int = 1024
+    comic_log_every: int = 100
+
+    # Fixed, finite validation prefix per DP rank. No test data during training.
+    val_every: int = 0
+    val_batches: int = 8
+    val_seed: int = 1234
 
     shuffle_buffer_size: int = 100
     max_samples_per_sequence: int = 100

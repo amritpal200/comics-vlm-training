@@ -13,8 +13,14 @@ def build_task_encoder(
     image_token_id: int | None,
     video_token_id: int | None,
     spatial_merge_size: int | None,
+    split: str = "train",
 ) -> tuple[Any, dict[str, Any]]:
     cls = PretrainBatchEncoder if data_args.pretrain else PackedBatchEncoder
+    kwargs = {}
+    if data_args.comic_catalog:
+        from data.comic_encoder import ComicBatchEncoder
+        cls = ComicBatchEncoder
+        kwargs = {"data_args": data_args, "split": split}
     encoder = cls(
         processor,
         int(data_args.seq_len),
@@ -22,5 +28,6 @@ def build_task_encoder(
         image_token_id=-1 if image_token_id is None else image_token_id,
         video_token_id=-1 if video_token_id is None else video_token_id,
         spatial_merge_size=spatial_merge_size or 1,
+        **kwargs,
     )
     return encoder, {"packing_buffer_size": data_args.packing_buffer_size}

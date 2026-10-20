@@ -93,6 +93,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.data_args = cfg.data
         self.wandb_args = cfg.wandb
         self.debug_mode = bool(os.environ.get("DEBUG", False))
+        if self.data_args.val_every and self.training_args.tp_size != 1:
+            raise ValueError("Periodic validation currently requires training.tp_size=1")
 
         timeout = datetime.timedelta(seconds=int(os.environ.get("QWEN_NCCL_TIMEOUT_S", 600)))
         torch.distributed.init_process_group(backend='nccl', timeout=timeout)
@@ -123,13 +125,17 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.dp_mesh = self.parallel_dims.get_optional_mesh("batch")
         self.tp_mesh = self.parallel_dims.get_optional_mesh("tp")
         self.dp_size = self.dp_mesh.size() if self.dp_mesh is not None else 1
+        self.comic_contract = None
+        if self.data_args.comic_catalog:
+            from data.comic_contract import contract
+            self.comic_contract = contract(self.data_args, self.training_args, self.dp_size)
 
         self.device = torch.device(f"cuda:{self.local_rank}")
         if self.if_log_rank():
             wandb.init(
                 name=self.wandb_args.run_name,
                 project=self.wandb_args.project_name,
-                entity=self.wandb_args.entity_name,
+                entity=self.wandb_args.entity_name or None,
                 config={
                     **vars(self.model_args),
                     **vars(self.training_args),
@@ -179,20 +185,27 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             model_max_length=int(self.data_args.seq_len),
             padding_side="right",
             use_fast=False,
+            local_files_only=True,
         )
         self.pad_token_id = self.tokenizer.pad_token_id
 
         self.processor = AutoProcessor.from_pretrained(
             self.training_args.model_dir,
             max_pixels=1048576,
+            local_files_only=True,
         )
         _apply_chat_template(self.processor, self.training_args.chat_template)
 
+        from megatron.energon.errors import reraise_exception
+        worker_options = ({"global_error_handler": reraise_exception}
+                          if self.data_args.comic_catalog else {})
         worker_config = WorkerConfig(
             rank=self.data_rank,
             world_size=self.dp_size,
             data_parallel_group=self.dp_mesh.get_group() if self.dp_mesh is not None else None,
-            num_workers=2,
+            num_workers=self.data_args.num_workers,
+            seed_offset=self.data_args.seed,
+            **worker_options,
         )
 
         task_encoder, extra_ds_kwargs = build_task_encoder(
@@ -422,6 +435,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             state_dict,
             self.rank(),
             self.if_log_rank(),
+            strict=self.comic_contract is not None,
         )
 
         if self.data_args.save_dataloader_state:
@@ -432,11 +446,21 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 self.data_rank,
                 self.is_data_leader,
                 self.if_log_rank(),
+                strict=self.comic_contract is not None,
             )
+        if self.comic_contract is not None and self.rank() == 0:
+            destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
+            temporary = destination / "comic_contract.json.tmp"
+            temporary.write_text(json.dumps(self.comic_contract, sort_keys=True, indent=2) + "\n")
+            temporary.replace(destination / "comic_contract.json")
 
     def load_checkpoint(self, step_num, ckpt_dir=None):
         # where to read the resume checkpoint from; defaults to output_dir
         ckpt_dir = ckpt_dir or self.training_args.output_dir
+        if self.comic_contract is not None:
+            from data.comic_contract import validate_contract
+            validate_contract(Path(ckpt_dir) / f"checkpoint-step-{step_num}/comic_contract.json",
+                              self.comic_contract)
 
         # init AdamW state by calling step() with zero grads
         _init_optim_state(self.optimizer)
@@ -451,7 +475,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         }
 
         loaded = load_distributed_checkpoint(
-            ckpt_dir, step_num, state_dict, self.rank()
+            ckpt_dir, step_num, state_dict, self.rank(),
+            strict=self.comic_contract is not None,
         )
         if loaded is None:
             return
@@ -469,6 +494,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                     step_num,
                     self.data_loader,
                     self.data_rank,
+                    strict=self.comic_contract is not None,
                 )
             elif self.if_log_rank():
                 logger.info("restore_dataloader_state=false; data stream starts from scratch")
@@ -897,6 +923,15 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
 
                     if self.may_save() and self.global_step < self.training_args.total_steps:
                         self.save_checkpoint()
+                    if self.data_args.val_every > 0 and (
+                        self.global_step % self.data_args.val_every == 0
+                        or self.global_step == self.training_args.total_steps
+                    ):
+                        from train.validation import validate
+                        self._flush_log()
+                        validate(self)
+                        # Validation must not inflate the next training throughput interval.
+                        self.time_last_log = time.perf_counter()
 
         self.end_run()
 

@@ -1,0 +1,20 @@
+# Candidate debug stack from the CURRENT native model imports / INSTALL.md.
+# Resolve and freeze on CVC before offline transfer; not a validated lockfile.
+# Torch cu130 index is supplied to uv pip compile by setup_comics.sh.
+torch==2.14.0
+torchvision
+transformers==5.16.1
+megatron-energon==7.4.1
+attn-gym[linear]==0.0.8
+spmd-types
+apache-tvm-ffi==0.1.12
+tilelang==0.1.14
+wandb
+tyro
+safetensors
+pillow>=11,<13
+pyyaml>=6,<7
+webdataset
+pytest
+# flash_qla intentionally absent: its ffi/tilelang pins conflict with attn_gym.
+# compile=false avoids the known attn_gym fake-stride issue in the first run.

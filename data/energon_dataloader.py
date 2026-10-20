@@ -116,6 +116,12 @@ class PackedBatchEncoder(TaskEncoder):
 
     cookers = COOKERS
 
+    def prepare_image(self, image):
+        return cap_image_size(image)
+
+    def skip_sample(self, sample, reason):
+        raise SkipSample()
+
     def assistant_labels(self, ids: list[int]) -> torch.Tensor:
         """Unshifted labels: every assistant answer, through its `<|im_end|>` and the
         newline after it, as the id; everything else -100."""
@@ -137,16 +143,19 @@ class PackedBatchEncoder(TaskEncoder):
 
     @stateless(restore_seeds=True)
     def encode_sample(self, sample: EnergonSample) -> PackedSample:
+        return self.encode_prepared_sample(sample)
 
+    def encode_prepared_sample(self, sample: EnergonSample) -> PackedSample:
+        """Deterministic processor work; also usable by offline input inspection."""
         text = self.processor.apply_chat_template(
             conversation=sample.messages,
             tokenize=False,
             add_generation_prompt=False,
         )
         if sample.images:
-            images = [cap_image_size(im) for im in sample.images]
+            images = [self.prepare_image(im) for im in sample.images]
         elif sample.image is not None:
-            images = [cap_image_size(sample.image)]
+            images = [self.prepare_image(sample.image)]
         else:
             images = None
         try:
@@ -163,10 +172,10 @@ class PackedBatchEncoder(TaskEncoder):
         input_ids = inputs["input_ids"][0]
         length = input_ids.shape[0]
         if length > self.row_length:
-            raise SkipSample()
+            self.skip_sample(sample, "context_too_long")
         labels = self.assistant_labels(input_ids.tolist())
         if (labels != -100).sum() == 0:
-            raise SkipSample()  # nothing to learn from
+            self.skip_sample(sample, "no_assistant_labels")
 
         shifted = torch.full_like(labels, -100)
         shifted[:-1] = labels[1:]

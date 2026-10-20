@@ -16,7 +16,8 @@ def _dataloader_state_path(output_dir: str, step, data_rank: int) -> str:
 
 
 def save_dataloader_state(
-    output_dir: str, step, loader, data_rank: int, is_leader: bool, is_log_rank: bool
+    output_dir: str, step, loader, data_rank: int, is_leader: bool, is_log_rank: bool,
+    *, strict: bool = False,
 ) -> None:
     """Save the energon dataloader state to data_rank"""
     if not is_leader:
@@ -31,15 +32,19 @@ def save_dataloader_state(
     except Exception as e:
         logger.info(f"data_rank: {data_rank}")
         logger.info(f"exception saving dataloader state: {e}")
+        if strict:
+            raise
     else:
         if is_log_rank:
             logger.info(f"dataloader state at step {step} saved.")
 
 
-def load_dataloader_state(output_dir: str, step, loader, data_rank: int) -> None:
+def load_dataloader_state(output_dir: str, step, loader, data_rank: int, *, strict=False) -> None:
     """Restore the energon dataloader state for ``data_rank``"""
     path = _dataloader_state_path(output_dir, step, data_rank)
     if not os.path.exists(path):
+        if strict:
+            raise FileNotFoundError(f"Required dataloader checkpoint is missing: {path}")
         logger.info(f"no dataloader state at {path}; starting data stream from scratch")
         return
     try:
@@ -48,11 +53,13 @@ def load_dataloader_state(output_dir: str, step, loader, data_rank: int) -> None
     except Exception as e:
         logger.info(f"data_rank: {data_rank}")
         logger.info(f"exception restoring dataloader state: {e}")
+        if strict:
+            raise
 
 
-def save_distributed_checkpoint(output_dir: str, step, state_dict: dict, rank: int, is_log_rank: bool) -> None:
-    """Save ``state_dict`` for ``step``. Failures are logged, not raised, so a
-    single bad rank does not abort the whole run."""
+def save_distributed_checkpoint(output_dir: str, step, state_dict: dict, rank: int, is_log_rank: bool,
+                                *, strict=False) -> None:
+    """Save state; comic runs use strict=True so failures abort the run."""
     checkpoint_dir = _checkpoint_dir(output_dir, step)
     try:
         logger.info(f"checkpointing at {checkpoint_dir}")
@@ -63,12 +70,15 @@ def save_distributed_checkpoint(output_dir: str, step, state_dict: dict, rank: i
     except Exception as e:
         logger.info(f"rank: {rank}")
         logger.info(f"exception during checkpointing: {e}")
+        if strict:
+            raise
     else:
         if is_log_rank:
             logger.info(f"checkpoint at step {step} saved.")
 
 
-def load_distributed_checkpoint(output_dir: str, step_num, state_dict: dict, rank: int) -> dict | None:
+def load_distributed_checkpoint(output_dir: str, step_num, state_dict: dict, rank: int,
+                                *, strict=False) -> dict | None:
     """Load ``step_num`` into ``state_dict`` in-place and return it, or ``None``
     on failure. Synchronizes all ranks before loading."""
     checkpoint_dir = _checkpoint_dir(output_dir, step_num)
@@ -85,6 +95,8 @@ def load_distributed_checkpoint(output_dir: str, step_num, state_dict: dict, ran
     except Exception as e:
         logger.info(f"rank: {rank}")
         logger.info(f"exception during checkpointing: {e}")
+        if strict:
+            raise
         return None
     return state_dict
 

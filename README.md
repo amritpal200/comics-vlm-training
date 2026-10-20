@@ -13,6 +13,9 @@ already-sharded state dict.
 
 ## Documentation
 
+For ComicMaestro single-/two-/three-page Qwen3.5-2B debugging and the offline
+MN5 setup, start with [docs/COMIC_TRAINING.md](docs/COMIC_TRAINING.md).
+
 | Document | What is in it |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how models are defined, how parallelism is applied |

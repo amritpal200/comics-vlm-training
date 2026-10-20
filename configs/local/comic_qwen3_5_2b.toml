@@ -1,0 +1,70 @@
+# Local debug only: pretrained full-parameter SFT, mixed single/two/three-page tasks.
+[model]
+model_name = "Qwen/Qwen3.5-2B"
+use_model_dir_config = true
+train_llm = true
+train_mlp = true
+train_vit = true
+
+[training]
+model_dir = "/data/151-3/comics/models/Qwen3.5-2B"
+output_dir = "/data/151-3/comics/training_runs/qwen3_5_2b_debug"
+chat_template = "assets/chat_template_sft.jinja"
+random_init = false
+total_steps = 20
+save_steps = 10
+warmup_steps = 2
+scheduler_type = "cosine"
+lr_llm = 1e-5
+lr_mlp = 1e-5
+lr_vit = 1e-6
+tp_size = 1
+data_parallel = "fsdp"
+reshard_after_forward = "always"
+selective_ac_freq = 1
+compile = false
+precompile = false
+loss_chunks = 32
+tpi_multiplier = 1.0
+adamw_impl = "foreach_sr"
+master_dtype = "bfloat16"
+grad_reduce_dtype = "float32"
+deterministic = false
+
+[data]
+data_path = "/data/151-3/comics/prova_energonWebdataset/energon_metadataset.yaml"
+comic_root = "/data/151-3/comics/prova_energonWebdataset"
+comic_catalog = "/data/151-3/comics/task_catalog/task_catalog_v1.json"
+comic_index = "/data/151-3/comics/prova_energonWebdataset/comic_sequences.sqlite"
+seq_len = 8192
+num_workers = 2
+seed = 42
+shuffle_buffer_size = 64
+packing_buffer_size = 32
+max_samples_per_sequence = 100
+repeat = true
+save_dataloader_state = true
+restore_dataloader_state = true
+comic_multi_probability = 0.2
+comic_three_probability = 0.5
+comic_answer_format = "json"
+comic_max_image_size = 1024
+comic_log_every = 100
+val_every = 10
+val_batches = 8
+val_seed = 1234
+
+[data.comic_context_weights]
+4096 = 0.4
+8192 = 0.6
+
+[data.comic_family_weights]
+panel_masked_caption = 0.2
+sequence_panel_masked_caption = 0.2
+sequence_masked_caption = 0.0
+
+[wandb]
+project_name = "comic-vlm-debug"
+run_name = "qwen3.5-2b-mixed-pages"
+entity_name = ""
+log_topk = false
