@@ -83,7 +83,7 @@ module load cuda/13.2 gcc/13.2.0
 ## 6. Submit the short four-GPU test
 
 The launcher requests account `ehpc543`, QoS `acc_debug`, partition `acc`, one
-node, four GPUs, and 30 minutes. The account/QoS were confirmed by sacctmgr;
+node, four GPUs, 80 CPUs (20 per GPU), and 30 minutes. The account/QoS were confirmed by sacctmgr;
 partition `acc` is the existing launcher setting and is not yet verified by
 successful submission. Confirm it from an accepted BSC job example, or override
 with `sbatch --partition=CONFIRMED_PARTITION` if required.
