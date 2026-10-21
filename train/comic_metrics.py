@@ -49,9 +49,9 @@ def sampling_metrics(data, families):
     """Weights are conditional on eligible tasks; they are not global marginals."""
     values = {f"sampling/target/pages/{i}": p for i, p in enumerate([
         data.comic_single_page_probability, data.comic_double_page_probability,
-        data.comic_triple_page_probability], 1)}
+        data.comic_triple_page_probability, data.comic_quadruple_page_probability], 1)}
     weights = {"panel_masked_caption": .2, "sequence_panel_masked_caption": .2,
-               "sequence_masked_caption": 0., **data.comic_family_weights}
+               "sequence_masked_caption": .2, **data.comic_family_weights}
     for family in set(families) | set(weights):
         values[f"sampling/task_weight/{family}"] = weights.get(family, 1.)
     if data.comic_context_weights:

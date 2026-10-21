@@ -1,12 +1,26 @@
 # Qwen3.5-2B comic training
 
 This is the first debugging integration, not a production throughput claim.
-It supports **single-page, two-page, and three-page tasks**. Local runs are for
+It supports **single-page, two-page, three-page, and four-page tasks**. Local runs are for
 inspection/debugging; main training belongs on MN5. All commands below are
 user-run. No model training or environment installation
 was performed by the implementation agent.
 
 ## What goes into the model
+
+Images may use `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.gif`,
+or `.image` TAR member extensions. `.image` is decoded from its actual image
+bytes (for example PNG or JPEG), not treated as a distinct image codec. Invalid
+or animated `.image` payloads fail explicitly. Each sample still requires exactly
+one image and its prepared `.json`; `.annotation` is not a replacement for that JSON.
+This works for both training and CPU inspection without renaming TAR members.
+
+The extension does not determine multipage eligibility. When prepared order is
+present, use its sequence and page position. When order is null/missing, assume
+adjacent pages in the same TAR belong together, as requested for PopManga and
+other sources. No parsing of `old_annotations.path` or `download_metadata` is
+required. Temporary order metadata is passed to the task resolver in memory;
+stored JSONs and TARs are not changed.
 
 Complete TAR JSONs and the frozen catalog are required. The loader resolves a
 selected recipe lazily and constructs `instruction + input` as the user prompt.
@@ -41,21 +55,22 @@ order, disables page shuffle buffers and shard interleaving, and preserves arriv
 order during packing. Energon may partition a TAR into contiguous worker/rank
 ranges; each range remains ordered, and workers can advance independently.
 
-The adapter uses a rolling buffer of at most three pages. After selecting an
+The adapter uses a rolling buffer of at most four pages. After selecting an
 example it consumes only its selected pages and refills the buffer. Thus two-page
 selection can produce pages 1+2, 3+4, 5+6 without forced single-page block tails.
-Groups stop at TAR/dataset boundaries, chapter changes, gaps or duplicate positions;
+Groups stop at TAR/dataset boundaries and explicit chapter changes, gaps or duplicate positions;
 they never cross worker/rank ranges. Oversized/unavailable tasks can be skipped.
 Normal reading does not reopen pages as overlapping context; checkpoint restore
 may reread buffered pages by their Energon restore keys.
 
-The three explicit probabilities must be nonnegative and sum to one:
+The four explicit probabilities must be nonnegative and sum to one:
 
 ```toml
 [data]
 comic_single_page_probability = 0.70
 comic_double_page_probability = 0.15
-comic_triple_page_probability = 0.15
+comic_triple_page_probability = 0.10
+comic_quadruple_page_probability = 0.05
 ```
 
 These target example counts, not fractions of pages or tokens. Boundary and task
@@ -63,17 +78,32 @@ availability fallbacks still affect the achieved mixture; both requested and
 accepted page counts are logged. No page shuffle or length-based packing reorder
 is applied.
 
+Four-page tasks reuse the existing per-page annotation references and catalog
+templates at runtime. No TAR, task JSON, frozen catalog, or Energon metadata
+rewrite is needed, even when the legacy catalog declares `max_pages: 3`.
+The training adapter extends the resolver in memory; the installed data package
+does not need rebuilding. Whole-middle-page masking remains a three-page task.
+The final processed 32,768-token limit still applies. A short TAR tail can fall
+back to fewer pages. W&B logs requested and actual four-page counts/percentages.
+Generic configurations retain the old three-page mix unless the fourth
+probability is enabled; the comic TOML above enables four pages by default.
+This changes the checkpoint data contract to version 5: start a fresh run for
+the new sampling policy, rather than resuming the old exact data-loader state.
+
 There is no additional comic SQLite index and no index-building command.
-Existing Energon metadata (`.nv-meta`, `.tar.idx`) remains required. Catalog and
-annotation consistency is checked as pages are consumed; there is no full-dataset
-image-byte checksum scan before training.
+Existing Energon metadata (`.nv-meta`, `.tar.idx`) remains required. Catalog identity is checked as tasks are resolved. Per-page annotation checksum
+verification is disabled in training and inspection to avoid repeated JSON hashing.
+References and image dimensions are still checked when used. There is no full-dataset
+image-byte checksum scan before training. Changes to raw fields therefore do not
+fail just because of the old annotation hash, but removing referenced fields can
+still break a task.
 
 Training seeds each selection from its worker seed and checkpointed selection
 counter. Validation uses a stable hash of split, sample key and `val_seed`.
 Energon checkpoints the lookahead buffer's input keys and the selection counter;
 restoring an encoded sample uses its saved input keys and task seed. Keep dataset,
 catalog, worker/rank layout and sampling configuration unchanged for exact resume.
-The version-3 `comic_contract.json` rejects checkpoints from older indexed or
+The version-4 `comic_contract.json` rejects checkpoints from older indexed or
 fixed-block loaders. Dataset identity uses split membership and TAR sizes/mtimes.
 Per-rank metric counters are saved beside loader state and restored on resume.
 Checkpoint and loader-state errors are fatal for comic runs.
@@ -94,7 +124,7 @@ weights, then an eligible recipe/wording. Multipage selection makes bounded
 attempts to match the requested bucket and may fall back to another enabled
 bucket. Weights are conditional on available tasks, not exact global frequencies.
 
-The main/debug config now uses 28,672-token packed rows and the original catalog
+The main/debug config now uses 32,768-token packed rows and the original catalog
 context weights, fixed throughout training:
 
 ```toml
@@ -106,8 +136,11 @@ context weights, fixed throughout training:
 28672 = 0.10
 ```
 
-Buckets use context estimates, not a required output length. Formatting and image
-processing can change the exact count, which is checked afterward. Smaller tasks
+The task buckets still stop at 28,672. The final 32,768-token limit leaves up to
+4,096 tokens of headroom above that estimate for dynamic formatting and processor
+differences; this is not a guarantee that every task fits. Exact processed examples
+above 32,768 are skipped, never truncated. Buckets use estimates, not a required
+output length. Smaller tasks
 can be packed together in a row. The catalog itself is not modified.
 
 Automatic validation-driven sampling is **deferred**. Its prerequisite per-family
@@ -220,7 +253,7 @@ overlapping debug split. No comic sequence-index rebuild is needed.
 
 ## 2. Inspect actual model inputs (CPU, bounded)
 
-Run all three commands. Each examines at most 200 input pages, writes 12 accepted
+Run all four commands. Each examines at most 200 input pages, writes 12 accepted
 examples (or fewer if unavailable), and prints skips/fallback counts:
 
 ```bash
@@ -233,6 +266,9 @@ examples (or fewer if unavailable), and prints skips/fallback counts:
 "$COMIC_ENV/bin/python" utils/comic_data.py inspect \
   --config configs/local/comic_qwen3_5_2b.toml --split train --force-pages 3 \
   --output /data/151-3/comics/training_checks/three
+"$COMIC_ENV/bin/python" utils/comic_data.py inspect \
+  --config configs/local/comic_qwen3_5_2b.toml --split train --force-pages 4 \
+  --output /data/151-3/comics/training_checks/four
 ```
 
 Each example has images and a JSON containing exact messages, page keys, selected
@@ -256,9 +292,9 @@ On an allocated GPU, choose the GPU IDs explicitly:
 CUDA_VISIBLE_DEVICES=0 NGPUS=1 bash scripts/comic_train.sh
 ```
 
-Default: pretrained Qwen3.5-2B, full parameter training, DDP TP=1, 28,672-token
+Default: pretrained Qwen3.5-2B, full parameter training, DDP TP=1, 32,768-token
 packed rows, activation checkpointing, bf16 master weights with stochastic-round
-AdamW, compile disabled. All three page counts are enabled. Hardware memory
+AdamW, compile disabled. All four page counts are enabled. Hardware memory
 fit and training correctness remain unverified until this run.
 
 W&B logs stay offline under `/data/151-3/comics/training_runs/wandb`.
@@ -304,6 +340,22 @@ Only after local validation:
 bash scripts/bundle_comics.sh
 ```
 
+If a download fails, keep the partial bundle and retry with
+`bash scripts/bundle_comics.sh --resume`. Resume checks that installed package
+versions still match the saved requirements and reuses existing downloads.
+Completed bundles with `SHA256SUMS` are not overwritten. Explicit download
+platforms include every manylinux glibc tag from 2.5 through MN5's 2.34,
+including the `manylinux_2_27` tag used by NVIDIA cuBLAS.
+
+The Slurm launcher now defaults to `configs/mn5/comic_qwen3_5_2b.toml`:
+30,720 tokens per row, 61,440 tokens per microbatch, image limit 960,
+64 loss chunks, and 20 steps. Its paths match the confirmed ehpc543/uab637759
+layout. Source `scripts/comic_mn5_env.sh` for the project-hosted environment and
+scratch-hosted data/model/output paths. See [MN5_TRANSFER.md](MN5_TRANSFER.md)
+for the current transfer, installation, and submission commands.
+The local debug TOML is independent. Set `COMIC_CONFIG` to select another TOML.
+Create the repository's `logs/` directory before submitting the Slurm script.
+
 This freezes installed versions, downloads binary wheels compatible with the
 target platform, copies uv and obtains the exact managed Python runtime. uv
 manages installation; a uv-managed pip CLI is used solely to download wheels.
@@ -328,17 +380,14 @@ On MN5:
 
 ```bash
 cd ~/Comics/vlm-training
-export COMIC_STORAGE=/YOUR/PROJECT/comics
-bash scripts/install_comics_offline.sh "$COMIC_STORAGE/training_env_bundle/offline"
-source scripts/comic_env.sh
+source scripts/comic_mn5_env.sh
+bash scripts/install_comics_offline.sh "$COMIC_BUNDLE/offline"
 mkdir -p logs
 ```
 
-The local config paths need overriding for a standalone MN5 preflight/inspection
-config; the supplied Slurm script overrides model/data/catalog/output paths for
-the training command. Use a copied TOML with MN5 paths for preflight before
-submission. On an allocated GPU node, load the same CUDA/GCC modules and run
-`comic_preflight.py --config YOUR_MN5_CONFIG --cuda`.
+On an allocated GPU node, source the MN5 environment, load the CUDA/GCC modules,
+and run `utils/comic_preflight.py --config configs/mn5/comic_qwen3_5_2b.toml --cuda`
+with `$COMIC_ENV/bin/python`. The dedicated TOML already has the MN5 paths.
 
 Submit a short debugging job before any main run:
 

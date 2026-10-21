@@ -29,7 +29,7 @@ class ComicRollingDataset(BaseWrapperDataset):
         source = iter(self.dataset)
         exhausted = False
         while True:
-            while len(self._buffer.buffer) < 3 and not exhausted:
+            while len(self._buffer.buffer) < 4 and not exhausted:
                 try:
                     self._buffer.append(next(source))
                 except StopIteration:
@@ -69,5 +69,5 @@ class ComicRollingDataset(BaseWrapperDataset):
         return set_sample_restore_key(result, seed, skips, *keys, src=self)
 
     def config(self):
-        return {"type": type(self).__name__, "lookahead": 3,
+        return {"type": type(self).__name__, "lookahead": 4,
                 "dataset": self.dataset.config(), "worker_config": self.worker_config.config()}

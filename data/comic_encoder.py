@@ -1,8 +1,9 @@
-"""Energon adapter with restorable sequential 1/2/3-page tasks."""
+"""Energon adapter with restorable sequential 1/2/3/4-page tasks."""
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import fields
+import io
 import math
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from megatron.energon import Cooker, SkipSample, basic_sample_keys, stateless
 from megatron.energon.edataclass import edataclass
 from megatron.energon.flavors.base_dataset import Sample
 
-from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, dataset_manifest
+from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, dataset_manifest, documents_for_window
 from data.comic_tasks import NoTask, TaskSelector, fixed_seed, messages_for
 from data.cookers import EnergonSample
 from data.energon_dataloader import PackedBatchEncoder
@@ -29,9 +30,22 @@ class ComicPage(Sample):
 @stateless
 def cooker_comics(sample):
     images = [sample[k] for k in IMAGE_EXTENSIONS if k in sample]
-    if len(images) != 1 or not isinstance(images[0], Image.Image):
-        raise ValueError(f"{sample['__key__']}: expected exactly one decoded PIL image")
-    return ComicPage(**basic_sample_keys(sample), document=sample["json"], image=images[0])
+    if len(images) != 1:
+        raise ValueError(f"{sample['__key__']}: expected exactly one image")
+    image = images[0]
+    # Energon leaves the nonstandard .image extension as bytes. Pillow detects
+    # PNG/JPEG/etc. from the payload, independently of the filename extension.
+    if "image" in sample and isinstance(image, (bytes, bytearray, memoryview)):
+        try:
+            with Image.open(io.BytesIO(image)) as decoded:
+                if getattr(decoded, "n_frames", 1) != 1:
+                    raise ValueError(f"{sample['__key__']}: animated .image is unsupported")
+                image = decoded.convert("RGB")
+        except OSError as error:
+            raise ValueError(f"{sample['__key__']}: invalid .image payload") from error
+    if not isinstance(image, Image.Image):
+        raise ValueError(f"{sample['__key__']}: expected a decoded PIL image")
+    return ComicPage(**basic_sample_keys(sample), document=sample["json"], image=image)
 
 
 class ComicBatchEncoder(PackedBatchEncoder):
@@ -70,7 +84,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 self._catalog, self.tokenizer, seq_len=self.row_length,
                 page_probabilities=(self.data_args.comic_single_page_probability,
                                     self.data_args.comic_double_page_probability,
-                                    self.data_args.comic_triple_page_probability),
+                                    self.data_args.comic_triple_page_probability,
+                                    self.data_args.comic_quadruple_page_probability),
                 family_weights=self.data_args.comic_family_weights,
                 context_weights=self.data_args.comic_context_weights,
             )
@@ -123,7 +138,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if any(not consecutive_pages(a, b) for a, b in zip(pages, pages[1:])):
             raise ValueError("Nonconsecutive pages passed to comic encoder")
         rng = random.Random(seed)
-        documents = [page.document for page in pages]
+        documents = documents_for_window(pages)
         self.record("anchors")
         self.record(f"available_{len(pages)}_pages")
         task, count, fallback = self._selector.select(documents, rng)
@@ -171,10 +186,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
 
     def encode_window(self, pages, seed):
         """Pure window -> example; the rolling wrapper persists seed and input keys."""
-        from comic_maestro.instructions.compact import CompactResolver
         self._resources()
-        for page in pages:
-            CompactResolver(page.document, self._catalog, verify_annotations=True)
         consumed = 1
         try:
             cooked, task, keys = self.make_sample(pages, seed=seed)
@@ -203,7 +215,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
         from itertools import islice
         source, buffer = iter(pages), []
         while True:
-            buffer.extend(islice(source, 3 - len(buffer)))
+            buffer.extend(islice(source, 4 - len(buffer)))
             if not buffer:
                 return
             count = 1
@@ -212,10 +224,6 @@ class ComicBatchEncoder(PackedBatchEncoder):
             seed = fixed_seed(self.data_args.val_seed, buffer[0].__key__, self.split)
             consumed = 1
             try:
-                from comic_maestro.instructions.compact import CompactResolver
-                self._resources()
-                for page in buffer[:count]:
-                    CompactResolver(page.document, self._catalog, verify_annotations=True)
                 cooked, task, keys = self.make_sample(buffer[:count], seed=seed)
                 consumed = len(keys)
                 yield cooked, task, keys

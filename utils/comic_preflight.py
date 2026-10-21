@@ -38,7 +38,8 @@ def main():
                  family_weights=cfg.data.comic_family_weights,
                  page_probabilities=(cfg.data.comic_single_page_probability,
                                      cfg.data.comic_double_page_probability,
-                                     cfg.data.comic_triple_page_probability))
+                                     cfg.data.comic_triple_page_probability,
+                                     cfg.data.comic_quadruple_page_probability))
     if not list(Path(cfg.training.model_dir).glob("*.safetensors")):
         raise ValueError("Model snapshot has no safetensors files")
     print("catalog:", catalog.sha256)

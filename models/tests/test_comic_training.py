@@ -72,6 +72,12 @@ def fixture(root):
         extension = ("png", "jpg", "webp")[i % 3]
         Image.new("RGB", (80, 100), "white").save(pages / f"p{i:02d}.{extension}")
     prepare_folder(pages)
+    # Mix explicit and null page order; real loader/resume tests cover both.
+    for i in range(3, 6):
+        path = pages / f"p{i:02d}.json"
+        document = json.loads(path.read_text())
+        document["tasks"]["multi_page"]["order"] = None
+        path.write_text(json.dumps(document))
     splits = {"train": ["a.tar", "b.tar"], "val": ["v.tar"], "test": ["t.tar"]}
     for name, indices in [("a.tar", range(3)), ("b.tar", range(3, 6)),
                           ("v.tar", range(6, 9)), ("t.tar", range(9, 12))]:
@@ -79,7 +85,10 @@ def fixture(root):
             for i in indices:
                 for ext in (("png", "jpg", "webp")[i % 3], "json"):
                     path = pages / f"p{i:02d}.{ext}"
-                    archive.add(path, arcname=path.name)
+                    # Exercise .image through the real decoder, grouping and
+                    # checkpoint restoration, while preserving the image bytes.
+                    member = path.with_suffix(".image").name if ext != "json" and i % 4 == 3 else path.name
+                    archive.add(path, arcname=member)
     (root / ".nv-meta").mkdir()
     (root / ".nv-meta/split.yaml").write_text(yaml.safe_dump({"split_parts": splits, "exclude": []}))
     catalog = pages / "task_catalog.json"
@@ -199,6 +208,117 @@ class ComicsTests(unittest.TestCase):
             get_train_dataset(self.root, batch_size=1, repeat=False, shuffle_buffer_size=4,
                               max_samples_per_sequence=None, worker_config=worker,
                               task_encoder=encoder)
+
+    def test_image_extension_decodes_payload_and_rejects_invalid_samples(self):
+        import io
+        from data.comic_encoder import cooker_comics
+        from megatron.energon.flavors.webdataset.sample_decoder import SampleDecoder
+
+        decoder = SampleDecoder(image_decode="pil")
+        for format_name in ("PNG", "JPEG", "WEBP"):
+            payload = io.BytesIO()
+            Image.new("RGB", (80, 100), "white").save(payload, format=format_name)
+            raw = {"__key__": "page", "__restore_key__": ("synthetic", 0),
+                   "image": payload.getvalue(), "json": b'{}'}
+            decoded = decoder(raw)
+            page = cooker_comics(decoded)
+            self.assertEqual(page.image.size, (80, 100))
+            self.assertEqual(page.image.mode, "RGB")
+            self.assertEqual(page.image.getpixel((20, 20)), (255, 255, 255))
+            self.assertEqual(page.__restore_key__, ("synthetic", 0))
+        with self.assertRaisesRegex(ValueError, "invalid .image"):
+            cooker_comics({**decoded, "image": b"not an image"})
+        with self.assertRaisesRegex(ValueError, "exactly one image"):
+            cooker_comics({**decoded, "png": Image.new("RGB", (80, 100))})
+
+    def test_null_order_uses_tar_adjacency_without_mutating_json(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from data.comic_stream import consecutive_pages
+        encoder = self.encoder()
+        pages = [self.page(i) for i in range(3, 6)]
+        originals = deepcopy([p.document for p in pages])
+        # Deliberately stale source checksum must not trigger a per-page hash.
+        pages[0] = replace(pages[0], document=deepcopy(pages[0].document))
+        pages[0].document["tasks"]["metadata"]["source_annotation_sha256"] = "not-checked"
+        cooked, _, keys = encoder.make_sample(pages, seed=42)
+        self.assertEqual(keys, ["p03", "p04", "p05"])
+        encoded, count, reason = encoder.encode_window(pages, 42)
+        self.assertIsNone(reason)
+        self.assertEqual(count, 3)
+        self.assertIsNotNone(encoded)
+        self.assertEqual(len(cooked.images), 3)
+        self.assertEqual([p.document["tasks"]["multi_page"] for p in pages],
+                         [doc["tasks"]["multi_page"] for doc in originals])
+        self.assertFalse(consecutive_pages(pages[0], self.page(4, "a.tar")))
+        self.assertFalse(consecutive_pages(pages[-1], pages[0]))
+        self.assertFalse(consecutive_pages(pages[0], pages[-1]))
+        known = self.page(2, "b.tar")
+        self.assertEqual(len(encoder.make_sample([known, pages[0], pages[1]], seed=42)[2]), 3)
+
+    def test_four_pages_from_legacy_metadata_without_mutation(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from data.comic_multipage import TrainingMultiPageResolver
+        from data.comic_stream import documents_for_window
+        from train.comic_metrics import sampling_metrics
+
+        pages = [replace(self.page(i, "a.tar"), document=deepcopy(self.docs[i]))
+                 for i in range(4)]
+        for page in pages:
+            page.document["tasks"]["multi_page"]["order"] = None
+        originals = deepcopy([page.document for page in pages])
+        catalog_before = deepcopy(self.catalog.data)
+        documents = documents_for_window(pages)
+        resolver = TrainingMultiPageResolver(documents, self.catalog,
+                                             context_sizer=self.selector().sizer)
+        self.assertNotIn("sequence_masked_caption", resolver.available())
+        for family in ("sequence_page_counts", "sequence_all_captions"):
+            option = resolver.available()[family][0]
+            task = resolver.resolve(family, option)
+            self.assertEqual(len(task["pages"]), 4)
+            self.assertEqual(len(task["output"]), 4)
+        three = TrainingMultiPageResolver(documents[:3], self.catalog,
+                                          context_sizer=self.selector().sizer)
+        self.assertIn("sequence_masked_caption", three.available())
+
+        encoder = self.encoder(multi=0)
+        encoder.data_args.comic_single_page_probability = 0
+        encoder.data_args.comic_quadruple_page_probability = 1
+        cooked, task, keys = encoder.make_sample(pages, seed=42)
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(len(cooked.images), 4)
+        self.assertEqual(sum(c["type"] == "image" for c in cooked.messages[0]["content"]), 4)
+        encoded, consumed, reason = encoder.encode_window(pages, 42)
+        self.assertIsNone(reason)
+        self.assertEqual(consumed, 4)
+        self.assertEqual(encoded.comic["pages"], 4)
+        self.assertEqual(encoded.comic["requested_pages"], 4)
+        self.assertEqual(len(list(encoder.inspect_stream(pages))[0][2]), 4)
+        self.assertEqual(sampling_metrics(encoder.data_args, [task["family"]])[
+            "sampling/target/pages/4"], 1)
+        # A short TAR tail falls back without inventing or repeating page four.
+        _, tail_task, tail_keys = encoder.make_sample(pages[:3], seed=42)
+        self.assertEqual(len(tail_keys), 3)
+        self.assertTrue(tail_task["page_fallback"])
+        self.assertEqual([page.document for page in pages], originals)
+        self.assertEqual(self.catalog.data, catalog_before)
+
+    def test_final_context_allows_headroom_but_enforces_32768(self):
+        from megatron.energon import SkipSample
+        from data.task_encoder_factory import build_task_encoder
+        data = self.encoder(multi=0).data_args
+        data.seq_len = 32768
+        encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
+                                       video_token_id=-1, spatial_merge_size=2)
+        cooked, _, _ = encoder.make_sample(self.page(0), seed=42)
+        cooked.messages[1]["content"][0]["text"] = "x" * 29000
+        encoded = encoder.encode_prepared_sample(cooked)
+        self.assertGreater(encoded.length, 28672)
+        self.assertLessEqual(encoded.length, 32768)
+        cooked.messages[1]["content"][0]["text"] = "x" * 33000
+        with self.assertRaises(SkipSample):
+            encoder.encode_prepared_sample(cooked)
 
     def test_three_formats_preserve_canonical_answer(self):
         for output in ("A door opens.", [1, {"bbox": [0, 1, 2, 3]}], {"count": 4}):
@@ -479,7 +599,7 @@ class ComicsTests(unittest.TestCase):
         self.assertTrue(config.model.use_model_dir_config)
         self.assertFalse(config.training.random_init)
         self.assertEqual(config.data.comic_single_page_probability, .7)
-        self.assertEqual(config.data.seq_len, 28672)
+        self.assertEqual(config.data.seq_len, 32768)
         self.assertEqual(config.training.data_parallel, "ddp")
         self.assertEqual(config.data.comic_context_weights, {4096: .1, 8192: .15, 12288: .5, 20480: .15, 28672: .1})
         TaskSelector(self.catalog, FakeTokenizer(), seq_len=config.data.seq_len,

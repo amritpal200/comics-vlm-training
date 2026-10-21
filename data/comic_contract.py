@@ -16,7 +16,7 @@ def contract(data, training, dp_size):
         settings.pop(key)
     template = Path(training.chat_template).read_bytes()
     return {
-        "adapter_version": 3, "dataset": dataset_manifest(data.comic_root),
+        "adapter_version": 5, "dataset": dataset_manifest(data.comic_root),
         "grouping": "rolling-sequential-pages", "catalog": catalog.sha256,
         "settings": settings, "dp_size": dp_size,
         "chat_template_sha256": hashlib.sha256(template).hexdigest(),

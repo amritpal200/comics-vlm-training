@@ -1,7 +1,7 @@
 """Sequential comic stream boundaries and lightweight checkpoint identity."""
 from pathlib import Path
 
-IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"}
+IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "image"}
 
 
 def read_splits(root):
@@ -33,10 +33,33 @@ def dataset_manifest(root):
 
 
 def consecutive_pages(left, right):
-    """Never group across TARs, datasets, missing positions or chapter boundaries."""
+    """Use explicit order when present; otherwise trust same-TAR stream order."""
     def source(page):
         return tuple((str(s.dataset_path), s.shard_name) for s in page.__sources__)
     a = left.document["tasks"].get("multi_page", {}).get("order")
     b = right.document["tasks"].get("multi_page", {}).get("order")
-    return bool(source(left) and source(left) == source(right) and a and b
-                and a["group"] == b["group"] and b["position"] == a["position"] + 1)
+    if not source(left) or source(left) != source(right):
+        return False
+    if a is not None and b is not None:
+        return a["group"] == b["group"] and b["position"] == a["position"] + 1
+    # Missing order: user-authorized assumption that adjacent TAR pages belong
+    # together. Still prevent a repeated TAR's last page joining its first page.
+    for first, second in zip(left.__sources__, right.__sources__):
+        if isinstance(first.index, int) and isinstance(second.index, int):
+            if second.index != first.index + 1:
+                return False
+    return left.__key__ != right.__key__
+
+
+def documents_for_window(pages):
+    """Give the resolver temporary order metadata without changing stored JSONs."""
+    documents = [page.document for page in pages]
+    if all(doc["tasks"].get("multi_page", {}).get("order") is not None for doc in documents):
+        return documents
+    # The caller has already checked same-TAR sequential adjacency. The resolver
+    # needs one consistent local sequence, including windows mixing known/null order.
+    group = repr(tuple((str(s.dataset_path), s.shard_name) for s in pages[0].__sources__))
+    return [{**doc, "tasks": {**doc["tasks"], "multi_page": {
+        **doc["tasks"]["multi_page"],
+        "order": {"group": f"assumed-tar:{group}", "position": i},
+    }}} for i, doc in enumerate(documents)]

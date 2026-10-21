@@ -361,6 +361,7 @@ class Data:
     comic_single_page_probability: float = 0.70
     comic_double_page_probability: float = 0.15
     comic_triple_page_probability: float = 0.15
+    comic_quadruple_page_probability: float = 0.0
     comic_family_weights: dict[str, float] = field(default_factory=dict)
     comic_context_weights: dict[int, float] = field(default_factory=dict)
     comic_answer_format: str = "mixed"

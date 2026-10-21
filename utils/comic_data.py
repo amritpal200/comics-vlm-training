@@ -32,6 +32,7 @@ def inspect(args):
         data.comic_single_page_probability = float(args.force_pages == 1)
         data.comic_double_page_probability = float(args.force_pages == 2)
         data.comic_triple_page_probability = float(args.force_pages == 3)
+        data.comic_quadruple_page_probability = float(args.force_pages == 4)
     processor = AutoProcessor.from_pretrained(config.training.model_dir, local_files_only=True,
                                              max_pixels=1048576)
     if config.training.chat_template not in ("", "NULL"):
@@ -106,7 +107,7 @@ def main():
     preview.add_argument("--output", required=True)
     preview.add_argument("--samples", type=int, default=12)
     preview.add_argument("--max-anchors", type=int, default=200)
-    preview.add_argument("--force-pages", type=int, choices=[1, 2, 3])
+    preview.add_argument("--force-pages", type=int, choices=[1, 2, 3, 4])
     args = parser.parse_args()
     if args.command == "inspect" and (args.samples < 1 or args.max_anchors < 1):
         parser.error("--samples and --max-anchors must be positive")

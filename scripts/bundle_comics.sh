@@ -3,13 +3,30 @@
 # uv manages environments. pip is used only as a wheel downloader (uv has no
 # `pip download` subcommand); nothing is installed by pip.
 set -euo pipefail
+resume=false
+if [[ "${1:-}" == --resume ]]; then
+  resume=true
+  shift
+fi
+if (($#)); then
+  echo "Usage: bash scripts/bundle_comics.sh [--resume]" >&2
+  exit 1
+fi
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir/.."
 source "$script_dir/comic_env.sh"
 bundle="${COMIC_BUNDLE:-$COMIC_STORAGE/training_env_bundle}"
 out="$bundle/offline"
-if [ -e "$out" ]; then
-  echo "$out exists; choose a new COMIC_BUNDLE or inspect/remove it yourself." >&2
+if [ -e "$out/SHA256SUMS" ]; then
+  echo "$out already has a completed manifest; refusing to modify it." >&2
+  exit 1
+fi
+if [ -e "$out" ] && ! "$resume"; then
+  echo "$out exists; use --resume to continue an incomplete bundle." >&2
+  exit 1
+fi
+if "$resume" && [ ! -f "$out/requirements.txt" ]; then
+  echo "Cannot resume without $out/requirements.txt." >&2
   exit 1
 fi
 mkdir -p "$out/wheels"
@@ -20,14 +37,25 @@ import importlib.metadata as m
 from pathlib import Path
 import sys
 lines = sorted(f"{d.metadata['Name']}=={d.version}" for d in m.distributions())
-Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
+target = Path(sys.argv[1])
+content = "\n".join(lines) + "\n"
+if target.exists() and target.read_text() != content:
+    raise SystemExit("Installed packages changed since bundling began; use a new bundle directory.")
+target.write_text(content)
 PY
 python_version="$("$COMIC_ENV/bin/python" -c 'import platform; print(platform.python_version())')"
-uv python install --install-dir "$out/python" "$python_version"
+uv python install --no-bin --install-dir "$out/python" "$python_version"
+# pip's explicit --platform list does not imply all older glibc tags.
+# MN5 glibc 2.34 also accepts e.g. NVIDIA's manylinux_2_27 wheels.
+platform_args=()
+for minor in {34..5}; do
+  platform_args+=(--platform "manylinux_2_${minor}_x86_64")
+done
+platform_args+=(--platform manylinux2014_x86_64 --platform manylinux2010_x86_64
+               --platform manylinux1_x86_64 --platform linux_x86_64)
 uv tool run --from pip pip download --only-binary=:all: \
   --python-version 3.13 --implementation cp --abi cp313 \
-  --platform manylinux_2_34_x86_64 --platform manylinux_2_28_x86_64 \
-  --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 --platform linux_x86_64 \
+  "${platform_args[@]}" \
   --extra-index-url https://download.pytorch.org/whl/cu130 \
   --find-links "$out/wheels" --dest "$out/wheels" -r "$out/requirements.txt"
 git rev-parse HEAD > "$out/repo-base-commit.txt"

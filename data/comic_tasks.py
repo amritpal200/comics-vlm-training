@@ -36,16 +36,16 @@ class TaskSelector:
                  max_attempts=8):
         from comic_maestro.instructions.context import weights_for
 
-        if (len(page_probabilities) != 3
+        if (len(page_probabilities) not in (3, 4)
                 or any(not math.isfinite(v) or v < 0 for v in page_probabilities)
                 or not math.isclose(sum(page_probabilities), 1., abs_tol=1e-8)):
-            raise ValueError("The three page probabilities must be finite, nonnegative and sum to 1")
+            raise ValueError("The 3 or 4 page probabilities must be finite, nonnegative and sum to 1")
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
         self.catalog = catalog
         self.sizer = ProcessorContextSizer(catalog.data["context_policy"], tokenizer)
         self.weights = {"panel_masked_caption": .2, "sequence_panel_masked_caption": .2,
-                        "sequence_masked_caption": 0., **(family_weights or {})}
+                        "sequence_masked_caption": .2, **(family_weights or {})}
         if any(not math.isfinite(float(v)) or v < 0 for v in self.weights.values()):
             raise ValueError("Family weights must be finite and nonnegative.")
         configured = weights_for(self.sizer.config, context_weights or None)
@@ -59,17 +59,18 @@ class TaskSelector:
         from comic_maestro.instructions.compact import CompactResolver
         from comic_maestro.instructions.context import bucket
         from comic_maestro.instructions.multipage import (
-            MultiPageResolver, TaskTooLarge, consecutive, weighted_choice,
+            TaskTooLarge, consecutive, weighted_choice,
         )
+        from data.comic_multipage import TrainingMultiPageResolver
 
-        requested = (rng.choices([1, 2, 3], weights=self.page_probabilities)[0]
+        requested = (rng.choices(range(1, len(self.page_probabilities) + 1), weights=self.page_probabilities)[0]
                      if requested_pages is None else requested_pages)
         count = min(requested, len(documents))
         attempted_multi = count >= 2
         if attempted_multi:
             if any(not consecutive(a, b) for a, b in zip(documents[:count], documents[1:count])):
                 raise ValueError("Sequential group contains nonconsecutive pages.")
-            resolver = MultiPageResolver(documents[:count], self.catalog, context_sizer=self.sizer)
+            resolver = TrainingMultiPageResolver(documents[:count], self.catalog, context_sizer=self.sizer)
             available = {f: choices for f, choices in resolver.available().items()
                          if choices and self.weights.get(f, 1) > 0}
             wanted = weighted_choice(list(self.context_weights), self.context_weights, rng)

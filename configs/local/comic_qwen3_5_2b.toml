@@ -17,7 +17,7 @@ warmup_steps = 2
 scheduler_type = "cosine"
 lr_llm = 1e-5
 lr_mlp = 1e-5
-lr_vit = 1e-6
+lr_vit = 1e-5
 tp_size = 1
 data_parallel = "ddp"
 reshard_after_forward = "always"
@@ -35,7 +35,8 @@ deterministic = false
 data_path = "/data/151-3/comics/prova_energonWebdataset/energon_metadataset.yaml"
 comic_root = "/data/151-3/comics/prova_energonWebdataset"
 comic_catalog = "/data/151-3/comics/task_catalog/task_catalog_v1.json"
-seq_len = 28672
+# Final processed length, with headroom above the 28,672-token task buckets.
+seq_len = 32768
 num_workers = 2
 seed = 42
 shuffle_buffer_size = 0
@@ -46,7 +47,8 @@ save_dataloader_state = true
 restore_dataloader_state = true
 comic_single_page_probability = 0.70
 comic_double_page_probability = 0.15
-comic_triple_page_probability = 0.15
+comic_triple_page_probability = 0.10
+comic_quadruple_page_probability = 0.05
 comic_answer_format = "mixed"
 comic_metrics_interval = 10
 comic_max_image_size = 1024
@@ -70,7 +72,7 @@ dictionary = 1.0
 [data.comic_family_weights]
 panel_masked_caption = 0.2
 sequence_panel_masked_caption = 0.2
-sequence_masked_caption = 0.0
+sequence_masked_caption = 0.2
 
 [wandb]
 project_name = "comic-vlm-debug"
