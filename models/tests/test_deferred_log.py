@@ -87,7 +87,7 @@ def _capture(t, rec, h):
     seen = {}
     real_wandb, real_logger = tq.wandb, tq.logger
     tq.wandb = types.SimpleNamespace(
-        log=lambda m, step=None: seen.update(metrics=m, step=step)
+        log=lambda m, step=None, commit=False: seen.update(metrics=m, step=step)
     )
     tq.logger = types.SimpleNamespace(info=lambda *a, **k: None)
     try:

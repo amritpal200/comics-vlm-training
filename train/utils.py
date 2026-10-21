@@ -77,7 +77,9 @@ def dist_sum(x: torch.Tensor, group) -> torch.Tensor:
     and read it on a later step. A mean is a sum divided by the group size on the
     host side; there is no reason to spend a separate collective on `ReduceOp.AVG`.
     """
-    return funcol.all_reduce(x, reduceOp=c10d.ReduceOp.SUM.name, group=group)
+    # All ranks must retire the work, including ranks that discard log values.
+    # On CUDA this establishes stream ordering, not a CPU/device synchronize.
+    return funcol.wait_tensor(funcol.all_reduce(x, reduceOp=c10d.ReduceOp.SUM.name, group=group))
 
 def dist_max(x: torch.Tensor, group) -> torch.Tensor:
     """MAX all-reduce over `group`, no host sync.
@@ -88,7 +90,7 @@ def dist_max(x: torch.Tensor, group) -> torch.Tensor:
     is only honest as a MAX over every rank -- an OOM on one rank of 512 is
     invisible in a DP-only reduction.
     """
-    return funcol.all_reduce(x, reduceOp=c10d.ReduceOp.MAX.name, group=group)
+    return funcol.wait_tensor(funcol.all_reduce(x, reduceOp=c10d.ReduceOp.MAX.name, group=group))
 
 def dist_all_gather(x: torch.Tensor, group) -> torch.Tensor:
     """Gather a 1-D per-rank tensor across `group`.
