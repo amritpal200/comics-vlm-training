@@ -65,6 +65,14 @@ by the new run; preserve that source directory. Selection falls back to a new be
 if the previous referenced checkpoint has been removed. Automatically finding the
 latest step ignores unmarked interrupted writes once managed checkpoints exist.
 
+Comic token counters are restored from each rank's existing
+`comic_metrics_rankN.json` sidecar. Shared DCP scalar entries cannot preserve
+different rank-local counts; earlier resume logs could therefore show incorrect
+`tokens seen` totals. This correction works with existing comic checkpoints and
+does not change model/optimizer loading. Resume is not a bit-for-bit replay
+guarantee: per-rank RNG states are not currently checkpointed, stochastic rounding
+is enabled, and the production profile does not request deterministic kernels.
+
 ## User-run commands
 
 First finish dataset verification, transfer the manifest, and synchronize all new

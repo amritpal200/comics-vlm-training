@@ -546,6 +546,11 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         if self.comic_metrics is not None:
             metric_path = Path(ckpt_dir) / f"checkpoint-step-{step_num}/comic_metrics_rank{self.data_rank}.json"
             self.comic_metrics.load_state_dict(json.loads(metric_path.read_text()))
+            # DCP deduplicates plain scalar entries across ranks, but these
+            # counters are rank-local. The metric sidecar retains their exact
+            # values, including in checkpoints made before this fix.
+            self.tokens_seen.fill_(self.comic_metrics.total["tokens"])
+            self.tokens_seen_assistant.fill_(self.comic_metrics.total["assistant_tokens"])
         self.optimizer = loaded['optimizer']
         self.scheduler = loaded['scheduler']
 

@@ -41,6 +41,31 @@ def _distributed_drain_worker(rank, init_file, output):
 
 
 class CheckpointPolicyTests(unittest.TestCase):
+    def test_restore_uses_rank_local_counters_from_existing_sidecar(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from train.train_qwen import Trainer
+        from train.comic_metrics import ComicMetrics
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / 'checkpoint-step-10'
+            checkpoint.mkdir()
+            (checkpoint / 'comic_metrics_rank1.json').write_text(json.dumps({
+                'total': {'tokens': 123, 'assistant_tokens': 45}, 'window': {}}))
+            trainer = SimpleNamespace(
+                training_args=SimpleNamespace(output_dir=tmp), comic_contract=None,
+                optimizer=object(), scheduler=object(), model=object(),
+                tokens_seen=torch.tensor(0), tokens_seen_assistant=torch.tensor(0),
+                comic_metrics=ComicMetrics(), data_rank=1, rank=lambda: 1,
+                data_args=SimpleNamespace(save_dataloader_state=False), if_log_rank=lambda: False)
+            loaded = dict(tokens_seen=9999, tokens_seen_assistant=8888, step=10,
+                          optimizer=trainer.optimizer, scheduler=trainer.scheduler)
+            with (patch('train.train_qwen._init_optim_state'),
+                  patch('train.train_qwen.load_distributed_checkpoint', return_value=loaded)):
+                Trainer.load_checkpoint(trainer, 10, tmp)
+            self.assertEqual(trainer.tokens_seen.item(), 123)
+            self.assertEqual(trainer.tokens_seen_assistant.item(), 45)
+            self.assertEqual(trainer.global_step, 10)
+
     def test_retention_preserves_best_latest_and_unmanaged(self):
         from train.checkpoint import find_latest_checkpoint_step
         with tempfile.TemporaryDirectory() as tmp:
