@@ -274,11 +274,8 @@ TORCHAO_ADAMW = {
     "8bit": "AdamW8bit",
     "4bit": "AdamW4bit",
 }
-# "foreach_sr" is ours: `train/adamw_sr.py`. Same update as torchao's `_AdamW`
-# and the same stochastic rounding, but bucketed through flat fp32 scratch
-# instead of a Python loop with one compiled call per parameter -- ~18 kernel
-# launches per bucket rather than ~500 per step. It is the only implementation
-# that is both fast and safe at `master_dtype = "bfloat16"`.
+# "foreach_sr" uses FP32 moments and replica-consistent stochastic rounding
+# for BF16 weights. Flat scratch buffers bound temporary optimizer memory.
 ADAMW_IMPLS = ("foreach_sr", "foreach", "fused", "forloop", *TORCHAO_ADAMW)
 
 def build_adamw(param_groups, lr: float, weight_decay: float, impl: str,

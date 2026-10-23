@@ -224,15 +224,123 @@ def test_a_bucket_may_not_mix_dtypes():
         opt.step()
 
 
-if __name__ == "__main__":
-    import sys
 
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for fn in fns:
-        try:
-            fn()
-            print(f"  ok   {fn.__name__}")
-        except Exception as exc:
-            print(f"  FAIL {fn.__name__}: {type(exc).__name__}: {exc}")
-            sys.exit(1)
-    print(f"adamw_sr: {len(fns)} checks passed")
+def test_fp32_moment_decay():
+    p = torch.nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    opt = AdamWSR([p], lr=0, weight_decay=0, bucket_mb=1)
+    p.grad = torch.ones_like(p)
+    opt.step()
+    initial = opt.state[p]['exp_avg_sq'].clone()
+    p.grad.zero_()
+    for _ in range(1000):
+        opt.step()
+    assert opt.state[p]['exp_avg'].dtype == torch.float32
+    assert opt.state[p]['exp_avg_sq'].dtype == torch.float32
+    torch.testing.assert_close(opt.state[p]['exp_avg_sq'], initial * .999**1000,
+                               rtol=2e-5, atol=0)
+
+
+def test_replicas_ignore_global_rng():
+    ps = [torch.nn.Parameter(torch.linspace(.1, 1, 4096).bfloat16()) for _ in range(2)]
+    opts = [AdamWSR([p], lr=1e-5, bucket_mb=1) for p in ps]
+    for step in range(2000):
+        for rank, (p, opt) in enumerate(zip(ps, opts)):
+            torch.manual_seed(42 + rank + step)
+            torch.rand(7 + rank * 13)
+            before = torch.get_rng_state().clone()
+            p.grad = torch.full_like(p, .01)
+            opt.step()
+            assert torch.equal(before, torch.get_rng_state())
+        assert torch.equal(ps[0], ps[1])
+
+
+def test_bf16_resume_preserves_moments_and_rounding():
+    import copy
+    p = torch.nn.Parameter(torch.linspace(.1, 1, 256).bfloat16())
+    opt = AdamWSR([p], lr=1e-5, bucket_mb=1)
+    for _ in range(7):
+        p.grad = torch.full_like(p, .013)
+        opt.step()
+    saved = copy.deepcopy(opt.state_dict())
+    q = torch.nn.Parameter(p.detach().clone())
+    resumed = AdamWSR([q], lr=1e-5, bucket_mb=1)
+    resumed.load_state_dict(saved)
+    for name in ('exp_avg', 'exp_avg_sq'):
+        assert resumed.state[q][name].dtype == torch.float32
+        assert torch.equal(opt.state[p][name], resumed.state[q][name])
+    for i in range(20):
+        for param, optimizer in ((p, opt), (q, resumed)):
+            param.grad = torch.full_like(param, .01 * (i + 1))
+            optimizer.step()
+        assert torch.equal(p, q)
+    for state in saved['state'].values():
+        for name in ('exp_avg', 'exp_avg_sq'):
+            state[name] = state[name].bfloat16()
+    resumed.load_state_dict(saved)
+    assert resumed.state[q]['exp_avg_sq'].dtype == torch.float32
+
+
+def test_dcp_preserves_moment_precision(tmp_path):
+    import torch.distributed.checkpoint as dcp
+    p = torch.nn.Parameter(torch.ones(64, dtype=torch.bfloat16))
+    opt = AdamWSR([p], bucket_mb=1)
+    p.grad = torch.full_like(p, .013)
+    opt.step()
+    expected = opt.state[p]['exp_avg_sq'].clone()
+    dcp.save({'optimizer': opt}, checkpoint_id=tmp_path / 'checkpoint')
+    q = torch.nn.Parameter(p.detach().clone())
+    resumed = AdamWSR([q], bucket_mb=1)
+    q.grad = torch.zeros_like(q)
+    resumed.step()
+    dcp.load({'optimizer': resumed}, checkpoint_id=tmp_path / 'checkpoint')
+    assert resumed.param_groups[0]['step'] == 1
+    assert resumed.state[q]['exp_avg_sq'].dtype == torch.float32
+    assert torch.equal(expected, resumed.state[q]['exp_avg_sq'])
+
+
+def _ddp_rounding_worker(rank, init_path):
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel
+    torch.set_num_threads(1)
+    dist.init_process_group('gloo', init_method=f'file://{init_path}', rank=rank, world_size=2)
+    try:
+        torch.manual_seed(42 + rank)
+        model = DistributedDataParallel(torch.nn.Linear(16, 8, bias=False).bfloat16())
+        opt = AdamWSR(model.parameters(), lr=1e-4, bucket_mb=1)
+        for _ in range(100):
+            opt.zero_grad(set_to_none=True)
+            # Distinct local data and RNG consumption, synchronized gradients.
+            inputs = torch.randn(4, 16).bfloat16()
+            model(inputs).float().square().mean().backward()
+            opt.step()
+            weight = model.module.weight.detach()
+            copies = [torch.empty_like(weight) for _ in range(2)]
+            dist.all_gather(copies, weight)
+            assert torch.equal(copies[0], copies[1])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_process_ddp_replica_agreement(tmp_path):
+    torch.multiprocessing.spawn(_ddp_rounding_worker,
+                                args=(str(tmp_path / 'gloo_init'),), nprocs=2, join=True)
+
+
+def test_matches_fp32_adamw_reference():
+    p = torch.nn.Parameter(torch.linspace(-.1, .1, 64))
+    q = torch.nn.Parameter(p.detach().clone())
+    ours = AdamWSR([p], lr=1e-3, bucket_mb=1)
+    reference = torch.optim.AdamW([q], lr=1e-3, foreach=False)
+    for step in range(50):
+        grad = torch.linspace(-.01, .02, 64) * ((step % 3) - 1)
+        p.grad = grad.clone()
+        q.grad = grad.clone()
+        ours.step()
+        reference.step()
+    torch.testing.assert_close(p, q, rtol=1e-5, atol=1e-7)
+    for name in ('exp_avg', 'exp_avg_sq'):
+        torch.testing.assert_close(ours.state[p][name], reference.state[q][name])
+
+
+if __name__ == '__main__':
+    raise SystemExit(pytest.main([__file__, '-q']))
