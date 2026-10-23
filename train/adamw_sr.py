@@ -177,7 +177,8 @@ class AdamWSR(torch.optim.Optimizer):
             d_m, s_m = self._slices(f_m, items, lambda p: self.state[p]["exp_avg"])
             d_v, s_v = self._slices(f_v, items, lambda p: self.state[p]["exp_avg_sq"])
 
-            # gather: one multi-tensor launch each, bf16 -> fp32
+            # Gather into FP32 scratch: parameters/gradients may be BF16;
+            # persistent moments are already FP32. One launch per copy.
             torch._foreach_copy_(d_p, s_p)
             torch._foreach_copy_(d_g, s_g)
             torch._foreach_copy_(d_m, s_m)

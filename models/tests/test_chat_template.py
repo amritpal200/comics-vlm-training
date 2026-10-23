@@ -66,5 +66,45 @@ def test_silent_when_the_shipped_template_is_already_fine(caplog):
     assert "drops" not in caplog.text
 
 
+
+@pytest.mark.parametrize("thinking", [None, False, True])
+def test_comic_inference_prefix_matches_training(thinking):
+    from pathlib import Path
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+
+    training = Path(SFT_TEMPLATE).read_text()
+    inference = Path(SFT_TEMPLATE).with_name("chat_template_comic_inference.jinja").read_text()
+    messages = [{"role": "user", "content": [
+        {"type": "image"}, {"type": "text", "text": "Locate the panels."}]}]
+    kwargs = {} if thinking is None else {"enable_thinking": thinking}
+    prompt = _compile_jinja_template(inference).render(
+        messages=messages, add_generation_prompt=True, **kwargs)
+    completed = messages + [{"role": "assistant", "content": "ANSWER"}]
+    expected = _compile_jinja_template(training).render(
+        messages=completed, add_generation_prompt=False, **kwargs)
+    assert prompt.endswith("<|im_start|>assistant\n")
+    assert "<think>" not in prompt
+    assert prompt + "ANSWER<|im_end|>\n" == expected
+    assert _compile_jinja_template(inference).render(
+        messages=completed, add_generation_prompt=False, **kwargs) == expected
+
+
+def test_comic_inference_preserves_explicit_reasoning_history():
+    from pathlib import Path
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+
+    messages = [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer", "reasoning_content": "Reasoning"},
+        {"role": "user", "content": "Next question"},
+    ]
+    texts = [Path(SFT_TEMPLATE).read_text(),
+             Path(SFT_TEMPLATE).with_name("chat_template_comic_inference.jinja").read_text()]
+    rendered = [_compile_jinja_template(text).render(
+        messages=messages, add_generation_prompt=False) for text in texts]
+    assert rendered[0] == rendered[1]
+    assert "<think>\nReasoning\n</think>" in rendered[1]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
