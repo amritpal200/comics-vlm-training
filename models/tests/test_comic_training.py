@@ -135,6 +135,123 @@ class ComicsTests(unittest.TestCase):
         return build_task_encoder(data, FakeProcessor(), image_token_id=10,
                                   video_token_id=-1, spatial_merge_size=2)[0]
 
+    def validation_encoder(self):
+        from data.task_encoder_factory import build_task_encoder
+        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+                    seq_len=8192, tokens_per_microbatch=8192, comic_log_every=0)
+        return build_task_encoder(data, FakeProcessor(), image_token_id=10,
+                                  video_token_id=-1, spatial_merge_size=2, split="val")[0]
+
+    def test_fixed_validation_manifest_replay_and_rank_invariance(self):
+        from data.comic_validation import build_manifest, ManifestValidation, rank_slots
+        encoder = self.validation_encoder()
+        manifest = build_manifest(encoder, per_family=2, families=["captioning", "detection"], seed=42)
+        self.assertEqual(manifest["report"]["shortages"], {})
+        self.assertEqual(len(manifest["entries"]), 4)
+        self.assertEqual(manifest, build_manifest(self.validation_encoder(), per_family=2,
+                                                 families=["captioning", "detection"], seed=42))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "validation.json"
+            path.write_text(json.dumps(manifest))
+            reader = ManifestValidation(path, self.validation_encoder())
+            baseline = list(reader.batches(0, 1))
+            self.assertEqual(len(baseline), 4)
+            for world in (2, 3, 8, 32):
+                selected = []
+                counts = []
+                for rank in range(world):
+                    slots = list(rank_slots(4, rank, world))
+                    counts.append(len(slots))
+                    selected.extend(i for i, score in slots if score)
+                self.assertEqual(sorted(selected), list(range(4)))
+                self.assertEqual(len(set(counts)), 1)
+            replay = list(reader.batches(1, 3))
+            self.assertTrue(replay[0][1])
+            self.assertFalse(replay[1][1])
+            self.assertTrue(torch.equal(replay[0][0]["input"], baseline[1][0]["input"]))
+            self.assertTrue(torch.equal(replay[0][0]["labels"], baseline[1][0]["labels"]))
+
+    def test_validation_manifest_shortages_and_integrity(self):
+        from data.comic_validation import build_manifest, ManifestValidation
+        manifest = build_manifest(self.validation_encoder(), per_family=4, families=["captioning"])
+        self.assertEqual(manifest["report"]["shortages"]["captioning"]["selected"], 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "validation.json"
+            manifest["entries"][0]["pages"][0]["image"]["sha256"] = "invalid"
+            path.write_text(json.dumps(manifest))
+            reader = ManifestValidation(path, self.validation_encoder())
+            with self.assertRaisesRegex(ValueError, "member changed"):
+                next(reader.batches(0, 1))
+            manifest["shards"]["a.tar"] = (self.root / "a.tar").stat().st_size
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "outside val"):
+                ManifestValidation(path, self.validation_encoder())
+
+    def test_validation_macro_metrics(self):
+        from train.comic_metrics import validation_metrics
+        metrics = validation_metrics([{"family/a": [10, 10, 5, 1]},
+                                      {"family/b": [90, 30, 30, 2]}])
+        self.assertEqual(metrics["val/macro_family_loss"], 2)
+        self.assertEqual(metrics["val/macro_family_token_accuracy"], .75)
+        self.assertEqual(metrics["val/families_evaluated"], 2)
+
+    def test_validation_multipage_snapshot_roundtrip(self):
+        from data.comic_validation import build_manifest, ManifestValidation
+        manifest = build_manifest(self.validation_encoder(), per_family=1,
+                                  families=["sequence_masked_caption"], seed=42)
+        self.assertEqual(manifest["report"]["shortages"], {})
+        self.assertGreater(len(manifest["entries"][0]["pages"]), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "validation.json"
+            path.write_text(json.dumps(manifest))
+            batch, score = next(ManifestValidation(path, self.validation_encoder()).batches(0, 1))
+            self.assertTrue(score)
+            self.assertEqual(batch["comic_records"][0]["family"], "sequence_masked_caption")
+            self.assertGreater(batch["num_valid_tokens"], 0)
+
+    def test_validation_loop_excludes_padding_and_restores_model(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from train.validation import validate
+
+        class Model(torch.nn.Module):
+            lm_head = None
+
+            def preprocess_inputs(self, batch, **kwargs):
+                return batch["input"], batch["labels"], {}
+
+            def forward(self, inputs, **kwargs):
+                return inputs.float()
+
+        def batch():
+            return {"input": torch.tensor([1, 2]), "labels": torch.tensor([1, 2]),
+                    "num_valid_tokens": 2, "num_samples": 1, "num_tokens": 2,
+                    "comic_records": [{"family": "captioning", "pages": 1,
+                                       "context": 4096, "format": "normal"}]}
+
+        manifest = SimpleNamespace(entries=[{}, {}, {}], sha256="test",
+                                   batches=lambda *args: iter([(batch(), True), (batch(), False)]))
+        trainer = SimpleNamespace(
+            tp_size=1, data_args=Data(comic_val_manifest="test.json", val_batches=0),
+            data_rank=1, dp_size=2, dp_mesh=None, processor=None, image_token_id=10,
+            video_token_id=-1, spatial_merge_size=2, model=Model(), device="cpu",
+            parallel_dims=SimpleNamespace(spmd_dense_mesh=lambda: None),
+            training_args=SimpleNamespace(loss_chunks=2), global_step=1,
+            if_log_rank=lambda: False, _all_ranks_have_batch=lambda present: present)
+        with (patch("data.task_encoder_factory.build_task_encoder", return_value=(None, None)),
+              patch("data.comic_validation.ManifestValidation", return_value=manifest),
+              patch("train.parallel.spmd.set_spmd_meshes"),
+              patch("train.parallel.spmd.set_current_spmd_mesh", side_effect=lambda *a: nullcontext()),
+              patch("train.validation.chunked_eval_loss", return_value=(torch.tensor(4.), torch.tensor(1)))):
+            metrics = validate(trainer)
+        self.assertEqual(metrics["val/samples"], 1)
+        self.assertEqual(metrics["val/assistant_tokens"], 2)
+        self.assertEqual(metrics["val/family/captioning/examples"], 1)
+        self.assertEqual(metrics["val/loss"], 2)
+        self.assertTrue(trainer.model.training)
+        self.assertFalse(trainer.model._skip_lm_head)
+
     def test_sequential_consumption_and_leftovers(self):
         for multi, three, expected in [(0, 0, [["p00"], ["p01"], ["p02"]]),
                                        (1, 0, [["p00", "p01"], ["p02"]]),
@@ -219,7 +336,7 @@ class ComicsTests(unittest.TestCase):
             payload = io.BytesIO()
             Image.new("RGB", (80, 100), "white").save(payload, format=format_name)
             raw = {"__key__": "page", "__restore_key__": ("synthetic", 0),
-                   "image": payload.getvalue(), "json": b'{}'}
+                   "image": payload.getvalue(), "json": json.dumps(self.docs[0]).encode()}
             decoded = decoder(raw)
             page = cooker_comics(decoded)
             self.assertEqual(page.image.size, (80, 100))
@@ -230,6 +347,33 @@ class ComicsTests(unittest.TestCase):
             cooker_comics({**decoded, "image": b"not an image"})
         with self.assertRaisesRegex(ValueError, "exactly one image"):
             cooker_comics({**decoded, "png": Image.new("RGB", (80, 100))})
+
+    def test_cooker_skips_empty_data_but_accepts_partial_annotation_sources(self):
+        from megatron.energon import SkipSample
+        from data.comic_encoder import cooker_comics
+        base = {"__key__": "page", "__restore_key__": ("synthetic", 0),
+                "png": Image.new("RGB", (80, 100))}
+        for doc in (None, {}, [], {"magi3": {"panels": []}},
+                    {"tasks": {}}, {"tasks": {"recipes": []}}):
+            with self.subTest(doc=doc), self.assertRaises(SkipSample):
+                cooker_comics({**base, "json": doc})
+        with self.assertRaises(SkipSample):
+            cooker_comics(base)
+        with self.assertRaises(SkipSample):
+            cooker_comics({**base, "json": {"tasks": self.docs[0]["tasks"],
+                                            "old_annotations": {"ocr": ["legacy"]}}})
+        for source in ("magi3", "qwen32B"):
+            doc = {"tasks": self.docs[0]["tasks"], source: {"present": True}}
+            self.assertIs(cooker_comics({**base, "json": doc}).document, doc)
+
+    def test_legacy_annotation_references_are_not_training_targets(self):
+        from data.comic_resolver import TrainingCompactResolver
+        resolver = TrainingCompactResolver(self.docs[0], self.catalog)
+        resolver.tasks = {**resolver.tasks, "annotation_paths": ["/old_annotations/ocr/0"]}
+        resolver.source = {"old_annotations": {"ocr": ["legacy"]}}
+        for value in ({"$ref": 0}, {"$box": 0}, {"$join": [{"$ref": 0}]}):
+            with self.assertRaisesRegex(NoTask, "legacy_annotation_reference"):
+                resolver.decode(value)
 
     def test_null_order_uses_tar_adjacency_without_mutating_json(self):
         from copy import deepcopy

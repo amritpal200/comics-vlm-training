@@ -93,6 +93,29 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.data_args = cfg.data
         self.wandb_args = cfg.wandb
         self.debug_mode = bool(os.environ.get("DEBUG", False))
+        from train.checkpoint_policy import CheckpointPolicy
+        self.checkpoint_policy = CheckpointPolicy(
+            self.training_args.output_dir, self.training_args.checkpoint_keep_last,
+            self.training_args.save_best_checkpoint, self.training_args.best_checkpoint_metric)
+        self._validation_metrics = None
+        self._last_validation_step = None
+        self._last_saved_step = None
+        self._full_pass_complete = False
+        if self.training_args.save_steps < 1:
+            raise ValueError("save_steps must be positive")
+        if self.training_args.save_best_checkpoint and (
+            not self.data_args.comic_val_manifest or self.data_args.val_every < 1
+        ):
+            raise ValueError("Best checkpoints require enabled fixed-manifest validation")
+        if self.training_args.until_data_exhausted:
+            if (self.data_args.repeat or self.training_args.tp_size != 1
+                    or self.training_args.data_parallel != "ddp"
+                    or self.training_args.tpi_multiplier != 1.0):
+                raise ValueError("Full-pass mode requires repeat=false, DDP, TP=1, tpi_multiplier=1")
+            if (self.training_args.scheduler_type != "wsd"
+                    or self.training_args.wsd_decay_ratio != 0
+                    or self.training_args.wsd_decay_steps != 0):
+                raise ValueError("Unknown-length full pass requires WSD warmup with decay disabled")
         if self.data_args.val_every and self.training_args.tp_size != 1:
             raise ValueError("Periodic validation currently requires training.tp_size=1")
 
@@ -420,6 +443,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         return self.optimizer, self.scheduler
 
     def save_checkpoint(self):
+        if self._last_saved_step == self.global_step:
+            return
         # we reset the cache and create new allocators
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -438,7 +463,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             state_dict,
             self.rank(),
             self.if_log_rank(),
-            strict=self.comic_contract is not None,
+            strict=(self.comic_contract is not None or self.training_args.checkpoint_keep_last > 0
+                    or self.training_args.save_best_checkpoint),
         )
 
         if self.data_args.save_dataloader_state:
@@ -449,7 +475,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 self.data_rank,
                 self.is_data_leader,
                 self.if_log_rank(),
-                strict=self.comic_contract is not None,
+                strict=(self.comic_contract is not None or self.training_args.checkpoint_keep_last > 0
+                        or self.training_args.save_best_checkpoint),
             )
         if self.comic_metrics is not None and self.is_data_leader:
             destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
@@ -462,6 +489,27 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             temporary = destination / "comic_contract.json.tmp"
             temporary.write_text(json.dumps(self.comic_contract, sort_keys=True, indent=2) + "\n")
             temporary.replace(destination / "comic_contract.json")
+        if not (self.comic_contract is not None or self.training_args.checkpoint_keep_last > 0
+                or self.training_args.save_best_checkpoint):
+            self._last_saved_step = self.global_step
+            return
+        # No pruning/complete marker until every rank has saved all sidecars.
+        torch.distributed.barrier()
+        status = [None]
+        if self.rank() == 0:
+            try:
+                metrics = self._validation_metrics if self._last_validation_step == self.global_step else None
+                removed = self.checkpoint_policy.complete(self.global_step, metrics)
+                for path in removed:
+                    logger.info(f"retention removed completed checkpoint: {path}")
+                if self.checkpoint_policy.best:
+                    logger.info(f"best checkpoint: {self.checkpoint_policy.best}")
+            except Exception as error:
+                status[0] = str(error)
+        torch.distributed.broadcast_object_list(status, src=0)
+        if status[0]:
+            raise RuntimeError(f"Checkpoint finalization failed: {status[0]}")
+        self._last_saved_step = self.global_step
 
     def load_checkpoint(self, step_num, ckpt_dir=None):
         # where to read the resume checkpoint from; defaults to output_dir
@@ -493,6 +541,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.tokens_seen.fill_(loaded['tokens_seen'])
         self.tokens_seen_assistant.fill_(loaded['tokens_seen_assistant'])
         self.global_step = loaded['step']
+        if self.rank() == 0:
+            self.checkpoint_policy.restore(Path(ckpt_dir) / f"checkpoint-step-{step_num}")
         if self.comic_metrics is not None:
             metric_path = Path(ckpt_dir) / f"checkpoint-step-{step_num}/comic_metrics_rank{self.data_rank}.json"
             self.comic_metrics.load_state_dict(json.loads(metric_path.read_text()))
@@ -860,6 +910,24 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 raise Exception("Could not found initial checkpoint, killing run")
             optimizer, scheduler = self.load_checkpoint(resume_step, load_dir)
 
+        if self.training_args.until_data_exhausted:
+            from train.finite_pass import drain_batches, padding_batch
+
+            def source_rank(present):
+                value = torch.tensor(self.rank() if present else self.world_size,
+                                     device=self.device, dtype=torch.int64)
+                torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MIN)
+                source = int(value.item())
+                return None if source == self.world_size else source
+
+            def share_template(batch, source):
+                payload = [padding_batch(batch) if self.rank() == source else None]
+                torch.distributed.broadcast_object_list(payload, src=source)
+                return payload[0]
+
+            data_iterator = drain_batches(data_iterator, source_rank=source_rank,
+                                          share_template=share_template, device=self.device)
+
         # helps with the compile warmup
         if self.training_args.precompile and self.training_args.compile:
             from train.precompile import precompile
@@ -885,7 +953,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         with prof_ctx as prof:
             
             # training loop
-            while self.global_step < self.training_args.total_steps:
+            while (self.training_args.until_data_exhausted
+                   or self.global_step < self.training_args.total_steps):
                 self.micro_step += 1
 
                 if self.debug_mode and not _cprof_active and self.global_step >= _CPROF_START:
@@ -895,13 +964,21 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 try:
                     # retrieve the batch
                     batch = next(data_iterator)
+                    if self.training_args.until_data_exhausted:
+                        batch, real = batch
+                        if not real:
+                            self.ntokens_last_batch.zero_()
+                            self.data_time_delta = 0.
                     local_has_batch = True
                 except StopIteration:
                     batch = None
                     local_has_batch = False
 
                 # check for data exhaustion
-                if not self.data_args.repeat:
+                if self.training_args.until_data_exhausted and not local_has_batch:
+                    self._full_pass_complete = True
+                    break
+                if not self.data_args.repeat and not self.training_args.until_data_exhausted:
                     if not self._all_ranks_have_batch(local_has_batch):
                         if self.if_log_rank():
                             logger.info(f"data exhausted on at least one rank at step {self.global_step}; stopping")
@@ -919,7 +996,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                         have_window = False
                         break
 
-                if not self.data_args.repeat:
+                if not self.data_args.repeat and not self.training_args.until_data_exhausted:
                     if not self._all_ranks_have_batch(have_window):
                         if self.if_log_rank():
                             logger.info(f"data exhausted mid-window on at least one rank at step {self.global_step}; stopping")
@@ -941,22 +1018,37 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                         _cprof_active = False
                         dump_cprofile(_cprof, self.training_args.output_dir, self.rank())
 
-                    if self.may_save() and self.global_step < self.training_args.total_steps:
-                        self.save_checkpoint()
                     if self.data_args.val_every > 0 and (
                         self.global_step % self.data_args.val_every == 0
-                        or self.global_step == self.training_args.total_steps
+                        or (not self.training_args.until_data_exhausted
+                            and self.global_step == self.training_args.total_steps)
                     ):
                         from train.validation import validate
                         self._flush_log()
-                        validate(self)
+                        self._validation_metrics = validate(self)
+                        self._last_validation_step = self.global_step
                         # Validation must not inflate the next training throughput interval.
                         self.time_last_log = time.perf_counter()
+                    if (self.may_save() or (self.training_args.save_best_checkpoint
+                                           and self._last_validation_step == self.global_step)):
+                        self.save_checkpoint()
 
         self.end_run()
 
     def end_run(self):
         self._flush_log()  # the last step staged a record nobody has emitted yet
+        if self.global_step == 0:
+            raise RuntimeError("No training steps completed; refusing to report a successful run")
+        if self.data_args.val_every > 0 and self._last_validation_step != self.global_step:
+            from train.validation import validate
+            self._validation_metrics = validate(self)
+            self._last_validation_step = self.global_step
+            # A terminal validation can promote an already saved final step.
+            self._last_saved_step = None
+        if self.if_log_rank() and self.training_args.until_data_exhausted:
+            logger.info(f"finite training pass exhausted on all ranks: {self._full_pass_complete}")
+            wandb.log({"data/full_pass_complete": int(self._full_pass_complete)},
+                      step=self.global_step, commit=False)
         if self.if_log_rank():
             logger.info(f"finalizing run at step {self.global_step}")
             logger.info(f"tokens seen: {int(self.tokens_seen)}")

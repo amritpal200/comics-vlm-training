@@ -104,13 +104,15 @@ def load_distributed_checkpoint(output_dir: str, step_num, state_dict: dict, ran
 def find_latest_checkpoint_step(output_dir: str) -> int | None:
     """Return the largest step number among ``checkpoint-step-*`` dirs, or
     ``None`` if there is nothing to resume from."""
-    possible_steps = []
-    for path in os.listdir(output_dir):
-        match = re.search(r"(\d+\.?\d*)$", path)
-        if not match:
-            continue
-        try:
-            possible_steps.append(int(match.group(1)))
-        except ValueError:
-            pass
-    return max(possible_steps) if possible_steps else None
+    from pathlib import Path
+    root = Path(output_dir)
+    if not root.is_dir():
+        return None
+    candidates = [(int(match[1]), path) for path in root.iterdir()
+                  if (match := re.fullmatch(r"checkpoint-step-(\d+)", path.name))
+                  and path.is_dir() and not path.is_symlink()]
+    managed = [(step, path) for step, path in candidates
+               if (path / "checkpoint_complete.json").is_file()]
+    # Legacy directories have no completion marker. Once managed checkpoints
+    # exist, never auto-resume a later interrupted/unmarked write.
+    return max((step for step, _ in (managed or candidates)), default=None)

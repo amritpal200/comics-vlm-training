@@ -53,8 +53,13 @@ def inspect(args):
     records = []
 
     def prepared():
-        pages = (cooker_comics(raw) for raw in islice(loader, args.max_anchors))
-        yield from encoder.inspect_stream(pages)
+        def pages():
+            for raw in islice(loader, args.max_anchors):
+                try:
+                    yield cooker_comics(raw)
+                except SkipSample:
+                    counts["skipped_incomplete_annotation"] += 1
+        yield from encoder.inspect_stream(pages())
 
     for cooked, task, keys in prepared():
         counts["examples_considered"] += 1

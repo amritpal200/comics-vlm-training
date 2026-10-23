@@ -29,6 +29,16 @@ class ComicPage(Sample):
 
 @stateless
 def cooker_comics(sample):
+    document = sample.get("json")
+    if not isinstance(document, dict) or not document:
+        raise SkipSample("empty_or_missing_json")
+    if not isinstance(document.get("tasks"), dict) or not document["tasks"]:
+        raise SkipSample("empty_or_missing_tasks")
+    # Either supported annotation source is sufficient; legacy data is ignored.
+    # Do not require both Magi and Qwen or scan/hash their large payloads.
+    if not any(isinstance(document.get(key), dict) and document[key]
+               for key in ("magi3", "qwen32B")):
+        raise SkipSample("empty_or_missing_annotations")
     images = [sample[k] for k in IMAGE_EXTENSIONS if k in sample]
     if len(images) != 1:
         raise ValueError(f"{sample['__key__']}: expected exactly one image")
@@ -45,7 +55,7 @@ def cooker_comics(sample):
             raise ValueError(f"{sample['__key__']}: invalid .image payload") from error
     if not isinstance(image, Image.Image):
         raise ValueError(f"{sample['__key__']}: expected a decoded PIL image")
-    return ComicPage(**basic_sample_keys(sample), document=sample["json"], image=image)
+    return ComicPage(**basic_sample_keys(sample), document=document, image=image)
 
 
 class ComicBatchEncoder(PackedBatchEncoder):
@@ -117,7 +127,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
         logger.warning(f"comic skip {sample.__key__}: {reason}")
         raise SkipSample()
 
-    def make_sample(self, sample, *, seed=None):
+    def make_sample(self, sample, *, seed=None, fixed_task=None, fixed_format=None):
         """Used by encode_sample and the user-run inspection command."""
         from comic_maestro.instructions.multipage import render_page
         from comic_maestro.instructions.representations import render_references
@@ -141,7 +151,11 @@ class ComicBatchEncoder(PackedBatchEncoder):
         documents = documents_for_window(pages)
         self.record("anchors")
         self.record(f"available_{len(pages)}_pages")
-        task, count, fallback = self._selector.select(documents, rng)
+        if fixed_task is None:
+            task, count, fallback = self._selector.select(documents, rng)
+        else:
+            from copy import deepcopy
+            task, count, fallback = deepcopy(fixed_task), len(pages), False
         selected = pages[:count]
         images = [page.image.convert("RGB") for page in selected]
         for image, document in zip(images, documents):
@@ -153,7 +167,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
             images = [render_page(im, task, i + 1) for i, im in enumerate(images)]
         keys = {field.name: getattr(sample, field.name) for field in fields(Sample)}
         keys["__sources__"] = tuple(src for page in selected for src in page.__sources__)
-        answer_format = self.data_args.comic_answer_format
+        answer_format = fixed_format or self.data_args.comic_answer_format
         if answer_format == "mixed":
             weights = self.data_args.comic_format_weights
             answer_format = rng.choices(list(weights), weights=list(weights.values()))[0]
@@ -184,12 +198,13 @@ class ComicBatchEncoder(PackedBatchEncoder):
         from data.comic_rolling import ComicRollingDataset
         return ComicRollingDataset(dataset, self, worker_config=worker_config)
 
-    def encode_window(self, pages, seed):
+    def encode_window(self, pages, seed, *, fixed_task=None, fixed_format=None):
         """Pure window -> example; the rolling wrapper persists seed and input keys."""
         self._resources()
         consumed = 1
         try:
-            cooked, task, keys = self.make_sample(pages, seed=seed)
+            cooked, task, keys = self.make_sample(pages, seed=seed,
+                                                 fixed_task=fixed_task, fixed_format=fixed_format)
             consumed = len(keys)
             encoded = self.encode_prepared_sample(cooked)
         except NoTask:

@@ -56,7 +56,7 @@ class TaskSelector:
         self.max_attempts = max_attempts
 
     def select(self, documents, rng, *, requested_pages=None):
-        from comic_maestro.instructions.compact import CompactResolver
+        from data.comic_resolver import TrainingCompactResolver as CompactResolver
         from comic_maestro.instructions.context import bucket
         from comic_maestro.instructions.multipage import (
             TaskTooLarge, consecutive, weighted_choice,

@@ -122,4 +122,10 @@ def validation_metrics(groups):
                         f"val/{name}/teacher_forced_token_accuracy": correct / max(1, tokens),
                         f"val/{name}/assistant_tokens": tokens,
                         f"val/{name}/examples": examples})
+    families = [values for name, values in combined.items()
+                if name.startswith("family/") and values[1] > 0]
+    if families:
+        metrics["val/macro_family_loss"] = sum(v[0] / v[1] for v in families) / len(families)
+        metrics["val/macro_family_token_accuracy"] = sum(v[2] / v[1] for v in families) / len(families)
+        metrics["val/families_evaluated"] = len(families)
     return metrics

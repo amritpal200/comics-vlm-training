@@ -6,6 +6,10 @@ inspection/debugging; main training belongs on MN5. All commands below are
 user-run. No model training or environment installation
 was performed by the implementation agent.
 
+For a fixed, family-balanced subset of the held-out validation pool, see
+[Fixed comic validation](COMIC_VALIDATION.md). The manifest is optional and
+preserves the same selected examples across GPU counts.
+
 ## What goes into the model
 
 Images may use `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.gif`,

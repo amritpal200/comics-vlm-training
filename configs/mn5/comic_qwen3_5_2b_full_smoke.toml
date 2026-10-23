@@ -1,0 +1,85 @@
+# MN5 full-dataset 32-GPU smoke test; NOT a production training schedule.
+# Launcher overrides paths and creates a unique output directory per Slurm job.
+[model]
+model_name = "Qwen/Qwen3.5-2B"
+use_model_dir_config = true
+train_llm = true
+train_mlp = true
+train_vit = true
+
+[training]
+model_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/models/Qwen3.5-2B"
+output_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/training_runs/qwen3_5_2b_full_smoke"
+chat_template = "assets/chat_template_sft.jinja"
+random_init = false
+total_steps = 20
+save_steps = 10
+warmup_steps = 2
+scheduler_type = "cosine"
+lr_llm = 1e-5
+lr_mlp = 1e-5
+lr_vit = 1e-5
+tp_size = 1
+data_parallel = "ddp"
+reshard_after_forward = "always"
+selective_ac_freq = 1
+compile = false
+precompile = false
+loss_chunks = 64
+tpi_multiplier = 1.0
+adamw_impl = "foreach_sr"
+master_dtype = "bfloat16"
+grad_reduce_dtype = "float32"
+deterministic = false
+
+[data]
+data_path = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/combined_mangasDatasets/energon_metadataset.yaml"
+comic_root = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/combined_mangasDatasets"
+comic_catalog = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/task_catalog/task_catalog_v1.json"
+# Final processed length, with headroom above the 28,672-token task buckets.
+seq_len = 30720
+tokens_per_microbatch = 61440
+num_workers = 2
+seed = 42
+shuffle_buffer_size = 0
+packing_buffer_size = 32
+# Comic loader disables subdivision into shuffled page sequences.
+repeat = true
+save_dataloader_state = true
+restore_dataloader_state = true
+comic_single_page_probability = 0.70
+comic_double_page_probability = 0.15
+comic_triple_page_probability = 0.10
+comic_quadruple_page_probability = 0.05
+comic_answer_format = "mixed"
+comic_metrics_interval = 10
+comic_max_image_size = 960
+comic_log_every = 100
+# Run the complete 5,120-example manifest once, at step 20.
+val_every = 20
+val_batches = 8 # ignored when comic_val_manifest is set
+comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v1_5120.json"
+val_seed = 1234
+
+[data.comic_context_weights]
+4096 = 0.10
+8192 = 0.15
+12288 = 0.50
+20480 = 0.15
+28672 = 0.10
+
+[data.comic_format_weights]
+normal = 1.0
+list = 1.0
+dictionary = 1.0
+
+[data.comic_family_weights]
+panel_masked_caption = 0.2
+sequence_panel_masked_caption = 0.2
+sequence_masked_caption = 0.2
+
+[wandb]
+project_name = "comic-vlm-full-smoke"
+run_name = "mn5-qwen3.5-2b-full-smoke"
+entity_name = ""
+log_topk = false

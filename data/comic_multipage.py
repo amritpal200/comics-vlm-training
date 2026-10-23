@@ -1,5 +1,5 @@
 """Extend legacy catalog recipes to four pages without rewriting their metadata."""
-from comic_maestro.instructions.compact import CompactResolver
+from data.comic_resolver import TrainingCompactResolver
 from comic_maestro.instructions.multipage import MultiPageResolver, consecutive
 
 
@@ -13,6 +13,6 @@ class TrainingMultiPageResolver(MultiPageResolver):
         # implementations. Its legacy constructor accepts at most three pages.
         # available() is lazy, so append page four before any tasks are resolved.
         super().__init__(documents[:3], catalog, context_sizer=context_sizer)
+        self.resolvers = [TrainingCompactResolver(document, catalog) for document in documents]
         if len(documents) == 4:
-            self.resolvers.append(CompactResolver(documents[3], catalog))
             self.data.append(documents[3]["tasks"]["multi_page"])

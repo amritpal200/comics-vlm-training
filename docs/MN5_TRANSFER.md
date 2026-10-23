@@ -1,5 +1,10 @@
 # MN5 first training transfer (ehpc543 / uab637759)
 
+For the final combined dataset and the 32-GPU fixed-validation smoke test, use
+[MN5 full dataset](MN5_FULL_DATASET.md). The instructions below retain the
+original example-dataset workflow. Bulk transfers should use the verified
+`uab637759@transfer1.bsc.es` endpoint; keep the `mn5` login alias for code/jobs.
+
 Code: `/home/uab/uab637759/Comics/vlm-training`.
 Environment and offline bundle: `/gpfs/projects/ehpc543/uab637759/comic-vlm`.
 Model, data, catalog, outputs and runtime caches:
@@ -37,19 +42,19 @@ MN5_SCRATCH=/gpfs/scratch/ehpc543/uab637759/comic-vlm
 
 rsync -a --partial --info=progress2 \
   /data/151-3/comics/training_env_bundle/offline/ \
-  "mn5:$MN5_PROJECT/training_env_bundle/offline/"
+  "uab637759@transfer1.bsc.es:$MN5_PROJECT/training_env_bundle/offline/"
 
 rsync -aL --partial --info=progress2 \
   /data/151-3/comics/models/Qwen3.5-2B/ \
-  "mn5:$MN5_SCRATCH/models/Qwen3.5-2B/"
+  "uab637759@transfer1.bsc.es:$MN5_SCRATCH/models/Qwen3.5-2B/"
 
 rsync -a --partial --info=progress2 \
   /data/151-3/comics/task_catalog/ \
-  "mn5:$MN5_SCRATCH/task_catalog/"
+  "uab637759@transfer1.bsc.es:$MN5_SCRATCH/task_catalog/"
 
 rsync -a --partial --info=progress2 \
   /data/151-3/comics/prova_energonWebdataset/ \
-  "mn5:$MN5_SCRATCH/datasets/prova_energonWebdataset/"
+  "uab637759@transfer1.bsc.es:$MN5_SCRATCH/datasets/prova_energonWebdataset/"
 ```
 
 Directory transfers include hidden Energon metadata. Model `-L` dereferences

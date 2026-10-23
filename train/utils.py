@@ -115,6 +115,8 @@ def create_WSD_scheduler(optimizer, training_args: TrainArgs):
         # warmup
         if current_step < warmup_steps:
             return float(current_step) / float(max(1, warmup_steps))
+        if decay_steps == 0:
+            return 1.0
         
         # stable
         if current_step < warmup_steps + stable_steps:

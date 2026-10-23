@@ -1,4 +1,4 @@
-"""Finite, fixed-task validation for the TP=1 debug path."""
+"""Finite validation, with optional fixed global comic task manifests."""
 import torch
 import torch.nn.functional as F
 
@@ -18,6 +18,8 @@ def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False):
 
 @torch.no_grad()
 def validate(trainer):
+    from dataclasses import replace
+    import time
     from megatron.energon import get_val_dataset, get_loader, WorkerConfig
     from megatron.energon.errors import reraise_exception
     from data.task_encoder_factory import build_task_encoder
@@ -28,19 +30,43 @@ def validate(trainer):
     if trainer.tp_size != 1:
         raise ValueError("Periodic validation currently requires tp_size=1.")
     args = trainer.data_args
-    if args.val_batches < 1:
+    started = time.monotonic()
+    manifest_path = args.comic_val_manifest
+    if not manifest_path and args.val_batches < 1:
         raise ValueError("val_batches must be positive")
     worker = WorkerConfig(rank=trainer.data_rank, world_size=trainer.dp_size, num_workers=0,
                           seed_offset=args.val_seed, global_error_handler=reraise_exception)
     encoder, _ = build_task_encoder(
-        args, trainer.processor, image_token_id=trainer.image_token_id,
+        replace(args, tokens_per_microbatch=args.seq_len) if manifest_path else args,
+        trainer.processor, image_token_id=trainer.image_token_id,
         video_token_id=trainer.video_token_id, spatial_merge_size=trainer.spatial_merge_size,
         split="val",
     )
-    dataset = get_val_dataset(args.data_path, split_part="val", worker_config=worker,
-                              batch_size=1, packing_buffer_size=1, task_encoder=encoder)
-    loader = get_loader(dataset)
-    iterator = iter(loader)
+    loader = None
+    manifest = None
+    if manifest_path:
+        from data.comic_validation import ManifestValidation
+        error = None
+        try:
+            manifest = ManifestValidation(manifest_path, encoder)
+        except Exception as exc:
+            error = exc
+        if not trainer._all_ranks_have_batch(manifest is not None):
+            raise RuntimeError("Validation manifest initialization failed on a rank") from error
+        if trainer.dp_mesh is not None:
+            identities = [None] * trainer.dp_size
+            torch.distributed.all_gather_object(identities, manifest.sha256,
+                                                 group=trainer.dp_mesh.get_group())
+            if len(set(identities)) != 1:
+                raise ValueError("Validation manifest differs between ranks")
+        iterator = iter(manifest.batches(trainer.data_rank, trainer.dp_size))
+        steps = (len(manifest.entries) + trainer.dp_size - 1) // trainer.dp_size
+    else:
+        dataset = get_val_dataset(args.data_path, split_part="val", worker_config=worker,
+                                  batch_size=1, packing_buffer_size=1, task_encoder=encoder)
+        loader = get_loader(dataset)
+        iterator = iter(loader)
+        steps = args.val_batches
     was_training = trainer.model.training
     old_skip = getattr(trainer.model, "_skip_lm_head", False)
     totals = torch.zeros(3, dtype=torch.float64, device=trainer.device)
@@ -50,10 +76,17 @@ def validate(trainer):
     completed = 0
     breakdown = {}
     try:
-        for _ in range(args.val_batches):
-            batch = next(iterator, None)
+        for _ in range(steps):
+            error, score = None, True
+            try:
+                item = next(iterator, None)
+                batch, score = item if manifest and item is not None else (item, True)
+            except Exception as exc:
+                error, batch = exc, None
             # Every FSDP rank must enter the same number of forwards.
             if not trainer._all_ranks_have_batch(batch is not None):
+                if manifest or error:
+                    raise RuntimeError("Validation input failed or ended early on a rank") from error
                 break
             records = batch.pop("comic_records", None)
             if records is not None and len(records) != 1:
@@ -73,7 +106,7 @@ def validate(trainer):
                 loss, correct = chunked_eval_loss(hidden, labels, trainer.model.lm_head,
                                                    trainer.training_args.loss_chunks,
                                                    return_correct=True)
-            if records:
+            if records and score:
                 record = records[0]
                 values = torch.stack((loss.double(), loss.new_tensor(count).double(),
                                       correct.double(), loss.new_tensor(1).double()))
@@ -82,9 +115,10 @@ def validate(trainer):
                     if key not in breakdown:
                         breakdown[key] = torch.zeros_like(values)
                     breakdown[key] += values
-            totals[0] += loss.double()
-            totals[1] += count
-            totals[2] += samples
+            if score:
+                totals[0] += loss.double()
+                totals[1] += count
+                totals[2] += samples
             completed += 1
         if trainer.dp_mesh is not None:
             torch.distributed.all_reduce(totals, group=trainer.dp_mesh.get_group())
@@ -100,6 +134,10 @@ def validate(trainer):
             groups = [None] * trainer.dp_size
             torch.distributed.all_gather_object(groups, local, group=trainer.dp_mesh.get_group())
         metrics.update(validation_metrics(groups))
+        metrics["val/seconds"] = time.monotonic() - started
+        if manifest:
+            metrics["val/manifest_sha256"] = manifest.sha256
+            metrics["val/manifest_examples"] = len(manifest.entries)
         if trainer.if_log_rank():
             logger.info(f"validation step={trainer.global_step}: {metrics}")
             wandb.log(metrics, step=trainer.global_step, commit=False)

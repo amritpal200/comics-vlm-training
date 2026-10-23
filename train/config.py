@@ -109,6 +109,12 @@ class Training:
 
     # "will checkpoint each `save_steps`"
     save_steps: int = 1000
+    # 0 keeps all checkpoints. Managed completed checkpoints only are pruned.
+    checkpoint_keep_last: int = 0
+    save_best_checkpoint: bool = False
+    best_checkpoint_metric: str = "val/macro_family_loss" # lower is better
+    # Drain one finite pass on every rank; total_steps is not a stopping limit.
+    until_data_exhausted: bool = False
 
     lr_llm: float = 2e-6
     lr_mlp: float = 1e-5
@@ -375,6 +381,9 @@ class Data:
     val_every: int = 0
     val_batches: int = 8
     val_seed: int = 1234
+    # Optional fixed global validation set; all entries run, independent of DP size.
+    # val_batches only controls the legacy prefix mode when this path is empty.
+    comic_val_manifest: str = ""
 
     shuffle_buffer_size: int = 100
     max_samples_per_sequence: int = 100
