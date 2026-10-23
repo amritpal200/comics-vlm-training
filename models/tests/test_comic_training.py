@@ -266,6 +266,39 @@ class ComicsTests(unittest.TestCase):
         got = list(encoder.inspect_stream([self.page(i) for i in range(2, 5)]))
         self.assertEqual([keys for _, _, keys in got], [["p02"], ["p03", "p04"]])
 
+    def test_extreme_aspect_ratio_skips_selected_group_only(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from data.comic_encoder import UnsupportedComicAspectRatio
+        encoder = self.encoder()
+        document = deepcopy(self.docs[0])
+        document['tasks']['metadata']['image_size'] = [1, 1000]
+        extreme = replace(self.page(0), document=document, image=Image.new('RGB', (1, 1000)))
+        task = dict(family='captioning', instruction='Describe the page.', input={},
+                    output='A comic page.', context_bucket=4096, estimated_context_tokens=2000,
+                    requested_pages=1, requested_context=4096)
+        encoded, consumed, reason = encoder.encode_window([extreme], 42, fixed_task=task,
+                                                          fixed_format='normal')
+        self.assertIsNone(encoded)
+        self.assertEqual((consumed, reason), (1, 'extreme_aspect_ratio'))
+        task.update(family='sequence_captioning', requested_pages=2)
+        encoded, consumed, reason = encoder.encode_window([extreme, self.page(1)], 42,
+                                                          fixed_task=task, fixed_format='normal')
+        self.assertIsNone(encoded)
+        self.assertEqual((consumed, reason), (2, 'extreme_aspect_ratio'))
+        task.update(family='captioning', requested_pages=1)
+        encoded, _, reason = encoder.encode_window([self.page(2)], 42, fixed_task=task,
+                                                    fixed_format='normal')
+        self.assertIsNotNone(encoded)
+        self.assertIsNone(reason)
+        with self.assertRaises(UnsupportedComicAspectRatio):
+            encoder.prepare_image(Image.new('RGB', (1000, 1)))
+        self.assertEqual(encoder.prepare_image(Image.new('RGB', (200, 1))).size, (200, 1))
+        # Actual coordinate/dimension inconsistencies still fail explicitly.
+        with self.assertRaisesRegex(ValueError, 'image dimensions'):
+            encoder.encode_window([replace(self.page(0), image=extreme.image)], 42,
+                                  fixed_task=task, fixed_format='normal')
+
     def test_boundaries_gaps_duplicates_and_chapters(self):
         from copy import deepcopy
         from dataclasses import replace

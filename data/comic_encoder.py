@@ -21,6 +21,10 @@ from data.energon_dataloader import PackedBatchEncoder
 from train.logger import logger
 
 
+class UnsupportedComicAspectRatio(SkipSample):
+    """Image cannot use the current geometry-preserving resize policy."""
+
+
 @edataclass
 class ComicPage(Sample):
     document: dict
@@ -116,7 +120,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
         scale = min(1., limit / max(w, h))
         size = (max(1, round(w * scale)), max(1, round(h * scale)))
         if max(size) > 200 * min(size):
-            raise ValueError("Extreme comic aspect ratio would need padding; geometry mapping required")
+            raise UnsupportedComicAspectRatio(
+                f"original={w}x{h}, resized={size[0]}x{size[1]}, aspect ratio exceeds 200:1")
         return image.resize(size, Image.Resampling.BICUBIC) if size != image.size else image
 
     def record(self, reason):
@@ -209,6 +214,14 @@ class ComicBatchEncoder(PackedBatchEncoder):
             encoded = self.encode_prepared_sample(cooked)
         except NoTask:
             return None, consumed, "no_enabled_task"
+        except UnsupportedComicAspectRatio as error:
+            self.record("extreme_aspect_ratio")
+            selected = pages[:consumed]
+            logger.warning("comic skip extreme_aspect_ratio: pages=%s shards=%s %s",
+                           [page.__key__ for page in selected],
+                           sorted({src.shard_name for page in selected for src in page.__sources__}),
+                           error)
+            return None, consumed, "extreme_aspect_ratio"
         except SkipSample:
             return None, consumed, "encoding_rejected"
         vision = int((encoded.input_ids == self.image_token_id).sum())

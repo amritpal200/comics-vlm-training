@@ -12,6 +12,16 @@ preserves the same selected examples across GPU counts.
 
 ## What goes into the model
 
+Images whose resized aspect ratio exceeds 200:1 are skipped with reason
+`extreme_aspect_ratio`. Logs include selected page keys, TAR names and original/
+resized dimensions. If a selected multipage task contains such an image, that
+selected group is skipped; unselected pages remain in the rolling buffer.
+No padding, cropping, coordinate changes or dataset rewrites are performed.
+Dimension/annotation mismatches still fail explicitly. Fixed-manifest validation
+fails if a frozen example becomes unavailable, rather than silently shrinking
+the evaluation set. Adapter contract version 7 records this training skip policy;
+older checkpoints are not exact-stream compatible.
+
 Images may use `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.gif`,
 or `.image` TAR member extensions. `.image` is decoded from its actual image
 bytes (for example PNG or JPEG), not treated as a distinct image codec. Invalid
