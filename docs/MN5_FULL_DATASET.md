@@ -29,7 +29,7 @@ Under `/gpfs/scratch/ehpc543/uab637759/comic-vlm`:
 | Asset | Relative path |
 |---|---|
 | Final data, including native Energon metadata/indexes | `datasets/combined_mangasDatasets/` |
-| Fixed validation | `datasets/validation_manifests/combined_mangas_v1_5120.json` |
+| Fixed validation | `datasets/validation_manifests/combined_mangas_v2_5120.json` |
 | Shared catalog | `task_catalog/task_catalog_v1.json` |
 | Model | `models/Qwen3.5-2B/` |
 | New run outputs | `training_runs/mn5_full_smoke_JOBID/` |
@@ -134,7 +134,8 @@ Do not use old example-data checkpoints: dataset and adapter contracts changed.
 ## 6. Production remains a separate decision
 
 The separate [production profile](MN5_PRODUCTION.md) now implements one finite
-pass, save/validation every 500 steps, latest-three-plus-best retention, and
+pass, validation every 100 steps (saving at each validation for best selection,
+plus every 500 steps), latest-three-plus-best retention, and
 100-step warmup followed by constant LR. Run and inspect the smoke/restore tests
 first. Do not treat this file's 20-step/2-step warmup as a production plan.
 No full-pool or generation-based evaluation is scheduled; adaptive sampling is

@@ -14,9 +14,13 @@ def atomic_json(path, value):
 
 
 class CheckpointPolicy:
-    def __init__(self, root, keep_last=0, save_best=False, metric="val/macro_family_loss"):
+    def __init__(self, root, keep_last=0, save_best=False, metric="val/macro_family_loss",
+                 protected_steps=()):
         if keep_last < 0:
             raise ValueError("checkpoint_keep_last must be nonnegative")
+        if any(step < 1 for step in protected_steps):
+            raise ValueError("Protected checkpoint steps must be positive")
+        self.protected_steps = set(protected_steps)
         self.root = Path(root).resolve()
         self.keep_last, self.save_best, self.metric = keep_last, save_best, metric
         self.best = None
@@ -64,6 +68,7 @@ class CheckpointPolicy:
             if metadata.get("version") == 1 and metadata.get("step") == number:
                 managed.append((number, path))
         protected = {p for _, p in sorted(managed, reverse=True)[:self.keep_last]}
+        protected |= {p for number, p in managed if number in self.protected_steps}
         protected.add(checkpoint)
         if self.best:
             protected.add(Path(self.best["path"]))

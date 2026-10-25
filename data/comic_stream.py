@@ -1,4 +1,5 @@
 """Sequential comic stream boundaries and lightweight checkpoint identity."""
+import json
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "image"}
@@ -30,6 +31,17 @@ def dataset_manifest(root):
             stat = (root / name).stat()
             shards[name] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
     return {"splits": splits, "shards": shards}
+
+
+def split_page_count(root, split):
+    """Pages in a split, from Energon's per-shard counts (.nv-meta/.info.json)."""
+    root = Path(root)
+    counts = json.loads((root / ".nv-meta" / ".info.json").read_text())["shard_counts"]
+    names = read_splits(root)[split]
+    missing = [name for name in names if name not in counts]
+    if missing:
+        raise ValueError(f"Energon shard counts missing for {missing[:3]}")
+    return sum(counts[name] for name in names)
 
 
 def consecutive_pages(left, right):

@@ -109,6 +109,8 @@ class Training:
 
     # "will checkpoint each `save_steps`"
     save_steps: int = 1000
+    # Additional one-off checkpoint steps (e.g. [100, 250]); never pruned by retention.
+    extra_save_steps: list[int] = field(default_factory=list)
     # 0 keeps all checkpoints. Managed completed checkpoints only are pruned.
     checkpoint_keep_last: int = 0
     save_best_checkpoint: bool = False
@@ -173,8 +175,26 @@ class Training:
     Use `0.0` to disable the decay.
     """
 
-    # percentage of minumum lr to decay, only for COSINE
+    # percentage of minumum lr to decay, for COSINE and progress-based WSD decay
     min_lr_ratio: float = 0.1
+
+    data_passes: float = 0.0
+    """
+    >0: train until the pages consumed on all ranks reach data_passes x the training
+    split (Energon shard counts), with repeat=true so ranks never run dry. Avoids the
+    until_data_exhausted tail where ranks drop out one by one (job 47903474: last 19%
+    of steps carried 7.7% of samples and validation loss rose 0.386 -> 0.495).
+    Each pass draws new task variants for the same pages. total_steps is ignored.
+    """
+
+    progress_decay_ratio: float = 0.0
+    """
+    WSD decay driven by DATA progress for one finite comic pass of unknown step
+    count: LR holds after warmup until consumed pages reach (1 - ratio) of the
+    training split's pages (Energon shard counts), then follows a cosine to
+    min_lr_ratio at the end of the data. 0 disables it. Needs until_data_exhausted
+    and comic data; step-based wsd_decay_* must stay 0.
+    """
     # ---------------
 
     data_parallel: str = "ddp" # fsdp, ddp
@@ -236,6 +256,15 @@ class Training:
     With `tp_size > 1`: shard the residual stream over TP
     between blocks (torchtitan's default). Without it torchtitan b21f7d43e
     double-counted `attention_norm` gradients; fixed in `models/qwen3_5/sharding.py`.
+    """
+
+    loss_normalization: str = "token"
+    """
+    "token": every supervised token weighs the same, so long answers (page
+    structure, captions) dominate the gradient. "example": every example weighs
+    the same (token weight 1/its answer length; normaliser = global example count),
+    so task probabilities set how much each task is trained. Comic configs use
+    "example".
     """
 
     loss_chunks: int = 8
@@ -372,13 +401,40 @@ class Data:
     comic_context_weights: dict[int, float] = field(default_factory=dict)
     comic_answer_format: str = "mixed"
     comic_format_weights: dict[str, float] = field(
-        default_factory=lambda: {"normal": 1., "list": 1., "dictionary": 1.})
+        default_factory=lambda: {"normal": 1., "list": 1., "dictionary": 1., "structured": 1.})
+    # Identity balancing (data/comic_tasks.py): character_identity is ~95% yes/no
+    # pairs, ~85% "different". Pick a pair with pair_share (else grouping) and a
+    # "same" pair with positive_share, when the page has one.
+    comic_identity_balance: bool = True
+    comic_identity_pair_share: float = 0.5
+    comic_identity_positive_share: float = 0.5
+    # Load-time variants (data/comic_variants.py), single-page only. Crop query:
+    # identity_retrieval with the reference character given as a cropped second
+    # image. Extra marked: draw coordinate references as colored outlines; with
+    # the prepared ~10% marked tasks, 0.22 gives ~30% drawn references.
+    comic_identity_crop_probability: float = 0.33
+    comic_extra_marked_probability: float = 0.22
+    # Share of single-page detection draws merged into one prompt with 2-4
+    # whole-page categories (panels/characters/texts/tails) and a keyed answer.
+    comic_multi_detection_probability: float = 0.3
+    # Load-time question paraphrases (data/comic_paraphrase.py): with this probability
+    # a catalog question is replaced by one of 4 meaning-preserving alternatives from
+    # comic_paraphrases (relative to the repo). "" or 0 disables.
+    comic_paraphrases: str = "assets/comic_question_paraphrases.json"
+    comic_paraphrase_probability: float = 0.5
+    # Share of single-page character_identity / speaker_links / tail_links draws asked
+    # as relations between numbered regions with an ID-pair answer (data/comic_variants.py).
+    comic_relation_pairs_probability: float = 0.3
     comic_metrics_interval: int = 10
     comic_max_image_size: int = 1024
     comic_log_every: int = 100
 
     # Fixed, finite validation prefix per DP rank. No test data during training.
     val_every: int = 0
+    # Denser validation early in training: every `val_early_every` steps up to and
+    # including `val_early_until`, then every `val_every`. 0 disables it.
+    val_early_every: int = 0
+    val_early_until: int = 0
     val_batches: int = 8
     val_seed: int = 1234
     # Optional fixed global validation set; all entries run, independent of DP size.

@@ -10,8 +10,8 @@ separate. This profile requests 8 nodes / 32 GPUs, `acc_ehpc` QoS on partition
 | Action | Production setting |
 |---|---|
 | Training duration | One finite pass, until every rank's loader is exhausted |
-| Checkpoint | Every 500 optimizer steps and at the end |
-| Fixed validation | Every 500 optimizer steps and at the end; all 5,120 examples |
+| Checkpoint | At every validation (for best selection), every 500 steps, and at the end |
+| Fixed validation | Steps 25, 50, 75, 100, then every 100 steps, and at the end; all 5,120 examples (~179 s on 32 GPUs) |
 | Checkpoint retention | Latest 3 completed checkpoints, plus best if older |
 | Best score | Lowest `val/macro_family_loss` for the same manifest |
 | Learning rate | 100-step linear warmup, then constant 1e-5 for all model groups |

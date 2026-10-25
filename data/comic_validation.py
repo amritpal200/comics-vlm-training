@@ -12,6 +12,7 @@ import random
 import tarfile
 
 from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, documents_for_window, read_splits
+from data.comic_formats import FORMAT_VERSION, FORMATS
 from data.comic_tasks import NoTask
 
 
@@ -31,7 +32,8 @@ def encoding_policy(encoder):
             "tokenizer": digest(vocab),
             "chat_template": getattr(processor, "chat_template", None),
             "image_processor": image_processor.to_dict() if image_processor is not None else {},
-            "image_token_id": encoder.image_token_id}))
+            "image_token_id": encoder.image_token_id,
+            "answer_format_version": FORMAT_VERSION}))
 
 
 def page_record(root, shard, item, document, image=None):
@@ -291,7 +293,7 @@ def build_manifest(encoder, *, per_family=160, seed=1234, max_pages=0, families=
                     raise NoTask("context_limit")
                 task.update(requested_pages=len(pages), requested_context=cap,
                             context_bucket=cap, estimated_context_tokens=estimate)
-                answer_format = ("normal", "list", "dictionary")[accepted % 3]
+                answer_format = FORMATS[accepted % len(FORMATS)]
                 encoded, _, reason = encoder.encode_window(pages, candidate["seed"],
                                                             fixed_task=task, fixed_format=answer_format)
                 if encoded is None:

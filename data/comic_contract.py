@@ -12,12 +12,13 @@ def contract(data, training, dp_size):
     catalog = TaskCatalog.load(data.comic_catalog)
     settings = asdict(data)
     for key in ("data_path", "comic_root", "comic_catalog",
-                "comic_log_every", "val_every", "val_batches", "comic_val_manifest",
+                "comic_log_every", "val_every", "val_early_every", "val_early_until",
+                "val_batches", "comic_val_manifest",
                 "restore_dataloader_state"):
         settings.pop(key)
     template = Path(training.chat_template).read_bytes()
     return {
-        "adapter_version": 7, "dataset": dataset_manifest(data.comic_root),
+        "adapter_version": 8, "dataset": dataset_manifest(data.comic_root),
         "grouping": "rolling-sequential-pages", "catalog": catalog.sha256,
         "settings": settings, "dp_size": dp_size,
         "chat_template_sha256": hashlib.sha256(template).hexdigest(),

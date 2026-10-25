@@ -3,6 +3,15 @@ import torch
 import torch.nn.functional as F
 
 
+def validation_due(step, data):
+    """Every `val_every` steps, plus every `val_early_every` steps through `val_early_until`."""
+    if data.val_every < 1:
+        return False
+    early = (data.val_early_every > 0 and step <= data.val_early_until
+             and step % data.val_early_every == 0)
+    return early or step % data.val_every == 0
+
+
 @torch.no_grad()
 def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False):
     """Token-summed CE without backward or a full sequence-by-vocab allocation."""
@@ -94,6 +103,9 @@ def validate(trainer):
             count = batch.pop("num_valid_tokens")
             samples = batch.pop("num_samples")
             batch.pop("num_tokens")
+            # Validation reports per-token loss within each family; drop training-only weights.
+            batch.pop("loss_weights", None)
+            batch.pop("num_examples", None)
             batch = {k: v.to(trainer.device) if isinstance(v, torch.Tensor) else v
                      for k, v in batch.items()}
             if "pixel_values" in batch:

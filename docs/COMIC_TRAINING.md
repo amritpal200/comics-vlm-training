@@ -38,16 +38,77 @@ stored JSONs and TARs are not changed.
 
 Complete TAR JSONs and the frozen catalog are required. The loader resolves a
 selected recipe lazily and constructs `instruction + input` as the user prompt.
-The canonical output is serialized as the assistant target. The default
-`comic_answer_format="mixed"` samples these three lossless formats with equal
-weights (change `[data.comic_format_weights]` to change the mix):
+The canonical output is serialized as the assistant target in a format that the
+prompt's last line requests. The model must follow that instruction: a model
+trained on one fixed layout per task ignored benchmark instructions such as
+`objects with key "box"` and answered in its training layout. The default
+`comic_answer_format="mixed"` samples four lossless formats with equal weights
+(change `[data.comic_format_weights]` to change the mix; `data/comic_formats.py`):
 
-- `normal`: plain text for string answers; canonical JSON for structured answers.
-- `list`: `[canonical_answer]`, including a nested list if the canonical answer is a list.
-- `dictionary`: `{"answer": canonical_answer}`.
+- `normal`: plain text for strings, a bare integer for counts, `true`/`false`,
+  canonical JSON otherwise. Several instruction wordings.
+- `list`: a JSON list. An answer that is already a list is returned unchanged,
+  never wrapped again; a scalar or object becomes a one-element list.
+- `dictionary`: `{"<key>": answer}`. The key varies (`answer`, `count`, `boxes`,
+  `text`, ...) and is always named in the instruction.
+- `structured`: a shape-specific layout named in the instruction. Box lists as
+  `[{"box"|"bbox"|"bbox_2d"|...: [x1,y1,x2,y2]}]`, corner objects
+  (`x1..y2` or `xmin..ymax`) or explicit bare boxes; single boxes likewise;
+  identity groups as objects; `yes`/`no` for booleans; JSON strings; text lists
+  as plain lines, numbered lines or objects; nested `bbox` fields renamed to a
+  requested key. Answers without such a layout (plain counts) use `dictionary`;
+  metrics and validation record the format actually used.
 
-The prompt explicitly requests the selected format. Set `comic_answer_format`
-to one of these names to force it. Legacy `json` and `wrapped` remain accepted.
+Single-page load-time variants and identity balancing (`data/comic_variants.py`,
+`data/comic_tasks.py`; stored data unchanged; seeded like formats):
+
+- `character_identity` is ~95% yes/no pairs (~85% "different") by entry count.
+  With `comic_identity_balance`, a yes/no pair is chosen with
+  `comic_identity_pair_share` (else "group all characters by identity") and a
+  "same" pair with `comic_identity_positive_share`, when the page has one.
+  Recipes are classified by catalog definition, cached per worker. A local
+  simulation gave grouping/different/same 61/22/17% (was 35/44/20%); grouping is
+  above 50% because some context buckets contain only grouping tasks.
+- `identity_retrieval_crop` (`comic_identity_crop_probability`, default 0.33 of
+  coordinate-mode `identity_retrieval`): the full page plus a crop of the
+  reference character as a second image (`Page:` / `Character crop:` labels), no
+  coordinates. The answer is every appearance on the page, including the cropped
+  one, sorted top-to-bottom. It is logged and validated as its own family.
+- Extra drawn references (`comic_extra_marked_probability`, default 0.22): a
+  coordinate-reference task is drawn with catalog palette outlines, its input
+  boxes become `{"color": ...}` and the instruction uses the prepared marked
+  wording. With the prepared ~10% marked tasks this gives ~29% drawn references
+  (local simulation 28.7%). Masked and multi-page tasks are never converted.
+
+- Combined detection (`comic_multi_detection_probability`, default 0.3 of
+  single-page detection draws, family `detection_multi`): 2–4 whole-page
+  categories of the same page in one prompt; the answer is an object keyed by
+  category (`panels`, `characters`, `texts`, `tails`), keys named in the prompt.
+- Question paraphrases (`comic_paraphrases`, `comic_paraphrase_probability` 0.5):
+  `assets/comic_question_paraphrases.json` holds 4 meaning-preserving paraphrases
+  for each of the 87 single-page and 26 multi-page catalog templates. A task is
+  paraphrased only if its template and parameters reproduce its question exactly;
+  the table is validated against the catalog at worker start.
+
+Loss and schedule (production):
+
+- `training.loss_normalization = "example"`: every example weighs the same (token
+  weight 1/its answer length; normaliser = global example count). With per-token
+  loss, a local simulation gave page/sequence structure ~75% of the loss and
+  counting/yes-no ~0%. Validation keeps per-token loss per family.
+- `training.progress_decay_ratio = 0.15` with `min_lr_ratio = 0.1`: warmup by steps,
+  then constant, then cosine decay over the last 15% of data progress (pages
+  consumed / training-split pages from `.nv-meta/.info.json`). Logged as
+  `train/data_progress`.
+- `training.extra_save_steps = [100, 250]`: extra checkpoints never pruned.
+
+Coordinates stay `[x1, y1, x2, y2]` in 0–1000 page coordinates in every format.
+Single-page prompts omit the `Page 1:` image label half the time (benchmark
+style); multi-page prompts always label pages. The selection is seeded, so
+exact resume and fixed validation remain reproducible. Set `comic_answer_format`
+to one name to force it. Legacy `json` and `wrapped` keep their old fixed wording.
+Benchmark prompts are deliberately not copied into training, so benchmark
+results measure instruction following rather than memorized wording.
 Final processor token counts, after formatting, enforce the sequence limit.
 No new vocabulary entries are added. Saved `$ref`/`$box` operators are resolved,
 not sent as model tokens. Literal reference formatting such as `<bbox>` in an
@@ -138,17 +199,25 @@ weights, then an eligible recipe/wording. Multipage selection makes bounded
 attempts to match the requested bucket and may fall back to another enabled
 bucket. Weights are conditional on available tasks, not exact global frequencies.
 
-The main/debug config now uses 32,768-token packed rows and the original catalog
-context weights, fixed throughout training:
+The comic configs use these context weights, fixed throughout training. The 8K
+bucket was raised from 0.15 (12K from 0.50, 20K from 0.15) to get more 8K examples:
 
 ```toml
 [data.comic_context_weights]
 4096 = 0.10
-8192 = 0.15
-12288 = 0.50
-20480 = 0.15
+8192 = 0.45
+12288 = 0.25
+20480 = 0.10
 28672 = 0.10
 ```
+
+Weights apply only among buckets a page actually has. In the local dataset
+(16,260 pages) every page has 4K single-page tasks, only 5.8% have 8K tasks, and
+none have longer single-page tasks; longer examples come from multi-page tasks.
+A selector simulation on 3,000 local pages gave achieved shares 4K/8K/12K/20K of
+86.9/11.3/1.7/0.1% with the old weights and 83.0/15.8/1.1/0.1% with these, with
+an unchanged page-count mix. Raising multi-page probabilities (0.55/0.20/0.15/0.10)
+would give about 23% 8K but changes the page mix; it is not enabled.
 
 The task buckets still stop at 28,672. The final 32,768-token limit leaves up to
 4,096 tokens of headroom above that estimate for dynamic formatting and processor

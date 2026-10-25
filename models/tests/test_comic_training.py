@@ -128,7 +128,7 @@ class ComicsTests(unittest.TestCase):
 
     def encoder(self, multi=1, three=1):
         from data.task_encoder_factory import build_task_encoder
-        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+        data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
                     seq_len=8192, comic_single_page_probability=1-multi,
                     comic_double_page_probability=multi*(1-three),
                     comic_triple_page_probability=multi*three, comic_log_every=0)
@@ -137,7 +137,7 @@ class ComicsTests(unittest.TestCase):
 
     def validation_encoder(self):
         from data.task_encoder_factory import build_task_encoder
-        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+        data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
                     seq_len=8192, tokens_per_microbatch=8192, comic_log_every=0)
         return build_task_encoder(data, FakeProcessor(), image_token_id=10,
                                   video_token_id=-1, spatial_merge_size=2, split="val")[0]
@@ -497,15 +497,17 @@ class ComicsTests(unittest.TestCase):
         with self.assertRaises(SkipSample):
             encoder.encode_prepared_sample(cooked)
 
-    def test_three_formats_preserve_canonical_answer(self):
+    def test_formats_preserve_canonical_answer(self):
         for output in ("A door opens.", [1, {"bbox": [0, 1, 2, 3]}], {"count": 4}):
             task = {"instruction": "Answer.", "output": output}
             normal = messages_for(task, 1, "normal")[1]["content"][0]["text"]
             self.assertEqual(normal if isinstance(output, str) else json.loads(normal), output)
             as_list = messages_for(task, 1, "list")[1]["content"][0]["text"]
-            as_dict = messages_for(task, 1, "dictionary")[1]["content"][0]["text"]
-            self.assertEqual(json.loads(as_list), [output])
-            self.assertEqual(json.loads(as_dict), {"answer": output})
+            self.assertEqual(json.loads(as_list), output if isinstance(output, list) else [output])
+            messages = messages_for(task, 1, "dictionary")
+            (key, value), = json.loads(messages[1]["content"][0]["text"]).items()
+            self.assertEqual(value, output)
+            self.assertIn(f'"{key}"', messages[0]["content"][-1]["text"])
 
     def test_rolling_refills_after_two_pages(self):
         # One synthetic TAR/chapter of six pages. Fixed blocks would yield 2,1,2,1.
@@ -529,7 +531,9 @@ class ComicsTests(unittest.TestCase):
         for seed in range(5):
             cooked, task, _ = encoder.make_sample(self.page(0), seed=seed)
             self.assertEqual(task["answer_format"], "list")
-            self.assertEqual(json.loads(cooked.messages[1]["content"][0]["text"]), [task["output"]])
+            output = task["output"]
+            self.assertEqual(json.loads(cooked.messages[1]["content"][0]["text"]),
+                             output if isinstance(output, list) else [output])
 
     def test_task_and_context_weight_controls(self):
         singles = {f for families in self.docs[0]["tasks"]["context_index"].values() for f in families}
@@ -654,7 +658,7 @@ class ComicsTests(unittest.TestCase):
         from megatron.energon.epathlib import EPath
         from megatron.energon.source_info import SourceInfo
 
-        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+        data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
                     seq_len=8192, comic_single_page_probability=0,
                     comic_double_page_probability=0, comic_triple_page_probability=1, comic_log_every=0)
         encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
@@ -707,7 +711,7 @@ class ComicsTests(unittest.TestCase):
         (self.root / ".nv-meta/dataset.yaml").write_text(yaml.safe_dump({
             "__module__": "megatron.energon", "__class__": "CrudeWebdataset",
             "subflavors": {"type_dataset": "comics"}}))
-        data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+        data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
                     seq_len=8192, comic_single_page_probability=.2,
                     comic_double_page_probability=.4, comic_triple_page_probability=.4, comic_log_every=0)
 
@@ -750,7 +754,7 @@ class ComicsTests(unittest.TestCase):
         from data.comic_contract import contract, validate_contract
         from train.config import Training
 
-        data = Data(comic_root=str(self.root),
+        data = Data(comic_paraphrase_probability=0., comic_root=str(self.root),
                     comic_catalog=str(self.catalog_path), seq_len=8192)
         training = Training(chat_template="assets/chat_template_sft.jinja")
         expected = contract(data, training, 1)
@@ -778,7 +782,7 @@ class ComicsTests(unittest.TestCase):
         self.assertEqual(config.data.comic_single_page_probability, .7)
         self.assertEqual(config.data.seq_len, 32768)
         self.assertEqual(config.training.data_parallel, "ddp")
-        self.assertEqual(config.data.comic_context_weights, {4096: .1, 8192: .15, 12288: .5, 20480: .15, 28672: .1})
+        self.assertEqual(config.data.comic_context_weights, {4096: .1, 8192: .45, 12288: .25, 20480: .1, 28672: .1})
         TaskSelector(self.catalog, FakeTokenizer(), seq_len=config.data.seq_len,
                      context_weights=config.data.comic_context_weights,
                      family_weights=config.data.comic_family_weights)
@@ -825,7 +829,7 @@ class ComicsTests(unittest.TestCase):
                 "subflavors": {"type_dataset": "comics"}}))
         outputs = []
         for _ in range(2):
-            data = Data(comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+            data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
                         seq_len=8192, comic_single_page_probability=0,
                         comic_double_page_probability=0, comic_triple_page_probability=1, comic_log_every=0)
             encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,

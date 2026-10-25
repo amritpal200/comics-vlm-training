@@ -118,6 +118,8 @@ def synthetic_batch_text(
         "positions": positions,
         "mrope_positions": positions.unsqueeze(-1).expand(-1, 3).contiguous(),
         "num_valid_tokens": int((labels != -100).sum()),
+        "loss_weights": (labels != -100).float() / max(int((labels != -100).sum()), 1),
+        "num_examples": 1,
     }
 
     for k, v in batch.items():
@@ -175,6 +177,8 @@ def synthetic_batch(
         "positions": positions,
         "mrope_positions": positions.unsqueeze(-1).expand(-1, 3).contiguous(),
         "num_valid_tokens": int((labels != -100).sum()),
+        "loss_weights": (labels != -100).float() / max(int((labels != -100).sum()), 1),
+        "num_examples": 1,
     }
     if images:
         h, w = _near_square(patches_per_image, spatial_merge_unit)

@@ -174,3 +174,20 @@ class FinitePassTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProtectedStepsTest(unittest.TestCase):
+    def test_extra_save_steps_survive_retention(self):
+        with tempfile.TemporaryDirectory() as root:
+            policy = CheckpointPolicy(root, keep_last=2, protected_steps=[100, 250])
+            removed = []
+            for step in (100, 200, 250, 300, 400, 500):
+                (Path(root) / f"checkpoint-step-{step}").mkdir()
+                removed += policy.complete(step)
+            kept = sorted(int(p.name.rsplit("-", 1)[1]) for p in Path(root).iterdir()
+                          if p.name.startswith("checkpoint-step-"))
+            self.assertEqual(kept, [100, 250, 400, 500])
+            self.assertEqual(sorted(Path(p).name for p in removed),
+                             ["checkpoint-step-200", "checkpoint-step-300"])
+        with self.assertRaises(ValueError):
+            CheckpointPolicy("unused", protected_steps=[0])

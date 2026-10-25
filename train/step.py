@@ -24,8 +24,15 @@ def forward_backward(
     loss_chunks: int = 8,
     compile_loss: bool = False,
     parallel_dims=None,
+    loss_normalization: str = "token",
 ):
-    """Run every micro-batch of a step; return (accumulated_loss, local_tokens, denom).
+    """Run every micro-batch of a step; return (accumulated_loss, local_count, denom).
+
+    ``loss_normalization="token"`` weighs every supervised token equally (below).
+    ``"example"`` weighs every example equally: each token carries the batch's
+    ``loss_weights`` (1 / its example's supervised tokens) and the normaliser is the
+    global number of supervised examples. ``local_count`` is this rank's tokens or
+    examples accordingly.
 
     torchtitan's normalisation (`trainer.py:872`): count valid tokens in every
     micro-batch on every DP rank before the first forward, then weight each token
@@ -53,12 +60,22 @@ def forward_backward(
     root post-backward callback calls it anyway. Fixed in 2.15.0.dev20260918, which
     runs this path unpatched at 1 and 2 ranks.
     """
+    if loss_normalization not in ("token", "example"):
+        raise ValueError(f"loss_normalization must be 'token' or 'example', got {loss_normalization!r}")
+    weights = [b.pop("loss_weights", None) for b in batches]
+    examples = [b.pop("num_examples", None) for b in batches]
     local_tokens = sum(b.pop("num_valid_tokens") for b in batches)
-    global_tokens = torch.tensor(local_tokens, dtype=torch.int64, device="cuda")
+    if loss_normalization == "example":
+        if any(w is None for w in weights) or any(e is None for e in examples):
+            raise ValueError("Per-example loss needs loss_weights/num_examples from the packed batch")
+        local_count = sum(examples)
+    else:
+        weights, local_count = [None] * len(batches), local_tokens
+    global_count = torch.tensor(local_count, dtype=torch.int64, device="cuda")
     if dp_group is not None and dp_group.size() > 1:
-        torch.distributed.all_reduce(global_tokens, group=dp_group.get_group())
+        torch.distributed.all_reduce(global_count, group=dp_group.get_group())
     # an all-masked step would divide by zero; its gradient is zero anyway
-    denom = global_tokens.clamp(min=1).to(torch.float32)
+    denom = global_count.clamp(min=1).to(torch.float32)
 
     accumulated = torch.zeros((), dtype=torch.float32, device="cuda")
     # torchtitan's get_spmd_context: module-boundary redistributions and the
@@ -72,7 +89,7 @@ def forward_backward(
     # the TP-only parity test -- has no such method to call.
     defer_sync = not ddp and len(batches) > 1 and hasattr(model, "set_requires_gradient_sync")
 
-    for i, batch in enumerate(batches):
+    for i, (batch, weight) in enumerate(zip(batches, weights)):
         last = i == len(batches) - 1
         if defer_sync:
             model.set_requires_gradient_sync(last)
@@ -89,15 +106,16 @@ def forward_backward(
                     # lm_head is its own FSDP unit, so the root's setting does not
                     # reach it -- the loss re-enables its sync on the last chunk
                     sync_grads=not defer_sync or last,
+                    weights=weight,
                 )
             else:
                 if parallel_dims is not None and parallel_dims.tp > 1:
                     raise ValueError("unchunked loss under TP would read vocab-sharded logits; use loss_chunks > 1")
                 model._skip_lm_head = False
                 logits = model(inputs, special_tokens=special_tokens, **extra)
-                loss = cross_entropy_sum(logits, labels) / denom
+                loss = cross_entropy_sum(logits, labels, weight) / denom
         with mesh_ctx(), record_function("backward_pass"):
             loss.backward()
         accumulated += loss.detach()
         del loss
-    return accumulated, local_tokens, denom
+    return accumulated, local_count, denom

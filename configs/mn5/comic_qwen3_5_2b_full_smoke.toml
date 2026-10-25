@@ -1,4 +1,6 @@
-# MN5 full-dataset 32-GPU smoke test; NOT a production training schedule.
+# MN5 32-GPU smoke test of the production settings: 0.08 pass (~60-90 steps), exercising
+# the data_passes stop, warmup, progress LR decay, validation and checkpoints.
+# Keep everything except schedule/output/wandb identical to the production TOML.
 # Launcher overrides paths and creates a unique output directory per Slurm job.
 [model]
 model_name = "Qwen/Qwen3.5-2B"
@@ -12,10 +14,20 @@ model_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/models/Qwen3.5-2B"
 output_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/training_runs/qwen3_5_2b_full_smoke"
 chat_template = "assets/chat_template_sft.jinja"
 random_init = false
-total_steps = 20
-save_steps = 10
-warmup_steps = 2
-scheduler_type = "cosine"
+total_steps = 1000 # ignored as a stopping limit when data_passes > 0
+until_data_exhausted = false # tail of ranks dropping out hurt job 47903474; use data_passes
+data_passes = 0.08 # smoke: ~8% of one pass
+save_steps = 40
+extra_save_steps = [50] # tests protected checkpoints
+checkpoint_keep_last = 3
+save_best_checkpoint = true
+best_checkpoint_metric = "val/macro_family_loss"
+warmup_steps = 20
+scheduler_type = "wsd"
+wsd_decay_steps = 0
+wsd_decay_ratio = 0.0 # step-based decay off: the pass length in steps is unknown
+progress_decay_ratio = 0.3 # smoke: cosine decay over the last 30% of the data, visible in a short run
+min_lr_ratio = 0.1 # LR ends at 10% of peak
 lr_llm = 1e-5
 lr_mlp = 1e-5
 lr_vit = 1e-5
@@ -25,7 +37,8 @@ reshard_after_forward = "always"
 selective_ac_freq = 1
 compile = false
 precompile = false
-loss_chunks = 64
+loss_normalization = "example" # every example weighs the same (train/config.py)
+loss_chunks = 128 # smaller logits chunks; GPUs were at the memory limit
 tpi_multiplier = 1.0
 adamw_impl = "foreach_sr"
 master_dtype = "bfloat16"
@@ -42,36 +55,50 @@ tokens_per_microbatch = 61440
 num_workers = 2
 seed = 42
 shuffle_buffer_size = 0
-packing_buffer_size = 32
+packing_buffer_size = 128 # batches were ~44% full with 32
 # Comic loader disables subdivision into shuffled page sequences.
-repeat = true
+repeat = true # ranks that finish early continue; data_passes decides the stop
 save_dataloader_state = true
 restore_dataloader_state = true
 comic_single_page_probability = 0.70
 comic_double_page_probability = 0.15
 comic_triple_page_probability = 0.10
 comic_quadruple_page_probability = 0.05
+# Identity balancing and load-time variants (docs/COMIC_TRAINING.md).
+comic_identity_balance = true
+comic_identity_pair_share = 0.5
+comic_identity_positive_share = 0.5
+comic_identity_crop_probability = 0.33
+comic_extra_marked_probability = 0.22
+comic_multi_detection_probability = 0.3
+comic_paraphrases = "assets/comic_question_paraphrases.json"
+comic_paraphrase_probability = 0.5
+comic_relation_pairs_probability = 0.3
 comic_answer_format = "mixed"
 comic_metrics_interval = 10
 comic_max_image_size = 960
 comic_log_every = 100
-# Run the complete 5,120-example manifest once, at step 20.
-val_every = 20
+# Full fixed validation at steps 25, 50, 75, 100, then every 100 steps, and at the end
+# of the pass (~179 s each on 32 GPUs).
+val_every = 100
+val_early_every = 25
+val_early_until = 100
 val_batches = 8 # ignored when comic_val_manifest is set
-comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v1_5120.json"
+comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v2_5120.json"
 val_seed = 1234
 
 [data.comic_context_weights]
 4096 = 0.10
-8192 = 0.15
-12288 = 0.50
-20480 = 0.15
+8192 = 0.45
+12288 = 0.25
+20480 = 0.10
 28672 = 0.10
 
 [data.comic_format_weights]
 normal = 1.0
 list = 1.0
 dictionary = 1.0
+structured = 1.0
 
 [data.comic_family_weights]
 panel_masked_caption = 0.2

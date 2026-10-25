@@ -96,7 +96,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         from train.checkpoint_policy import CheckpointPolicy
         self.checkpoint_policy = CheckpointPolicy(
             self.training_args.output_dir, self.training_args.checkpoint_keep_last,
-            self.training_args.save_best_checkpoint, self.training_args.best_checkpoint_metric)
+            self.training_args.save_best_checkpoint, self.training_args.best_checkpoint_metric,
+            protected_steps=self.training_args.extra_save_steps)
         self._validation_metrics = None
         self._last_validation_step = None
         self._last_saved_step = None
@@ -115,7 +116,28 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             if (self.training_args.scheduler_type != "wsd"
                     or self.training_args.wsd_decay_ratio != 0
                     or self.training_args.wsd_decay_steps != 0):
-                raise ValueError("Unknown-length full pass requires WSD warmup with decay disabled")
+                raise ValueError("Unknown-length full pass requires WSD warmup with step-based decay disabled")
+        passes = self.training_args.data_passes
+        if passes < 0:
+            raise ValueError("data_passes must be nonnegative")
+        if passes > 0:
+            # Stop at N passes of training pages over all ranks; repeat=true lets ranks
+            # that finish their shards early continue, so there is no shrinking tail.
+            if (self.training_args.until_data_exhausted or not self.data_args.repeat
+                    or not self.data_args.comic_catalog or self.training_args.tpi_multiplier != 1.0):
+                raise ValueError("data_passes needs until_data_exhausted=false, repeat=true, "
+                                 "comic data and tpi_multiplier=1")
+            if (self.training_args.scheduler_type != "wsd" or self.training_args.wsd_decay_ratio != 0
+                    or self.training_args.wsd_decay_steps != 0):
+                raise ValueError("data_passes uses WSD with step-based decay disabled (use progress_decay_ratio)")
+        if not 0 <= self.training_args.progress_decay_ratio < 1:
+            raise ValueError("progress_decay_ratio must be in [0, 1)")
+        if self.training_args.progress_decay_ratio > 0 and not (
+                (self.training_args.until_data_exhausted or passes > 0) and self.data_args.comic_catalog):
+            raise ValueError("progress_decay_ratio needs until_data_exhausted or data_passes, and comic data")
+        if (self.data_args.val_early_every < 0 or self.data_args.val_early_until < 0
+                or (self.data_args.val_early_every > 0) != (self.data_args.val_early_until > 0)):
+            raise ValueError("Set both val_early_every and val_early_until positive, or both 0")
         if self.data_args.val_every and self.training_args.tp_size != 1:
             raise ValueError("Periodic validation currently requires training.tp_size=1")
 
@@ -272,6 +294,19 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         self.samples_since_last_log = 0
         from train.comic_metrics import ComicMetrics
         self.comic_metrics = ComicMetrics() if self.comic_contract is not None else None
+        # Fraction of the training split's pages consumed on all ranks (drives LR decay).
+        self.data_progress = 0.0
+        self.total_train_pages = None
+        if self.training_args.progress_decay_ratio > 0 or self.training_args.data_passes > 0:
+            from data.comic_stream import split_page_count
+            # Progress denominator: data_passes passes (fractions allowed, e.g. for a
+            # smoke test), or one pass in until_data_exhausted mode.
+            passes = self.training_args.data_passes or 1.0
+            self.total_train_pages = split_page_count(self.data_args.comic_root, "train") * passes
+            if self.if_log_rank():
+                logger.info(f"data progress over {self.total_train_pages:.0f} pages "
+                            f"({passes:g} pass(es)); LR decay over the last "
+                            f"{self.training_args.progress_decay_ratio:.0%}")
 
         # Deferred logging -- see `_stage_log` / `_flush_log`.
         self._log_host = torch.zeros(_LOG_SLOTS, dtype=torch.float64).pin_memory()
@@ -438,7 +473,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         )
         self.scheduler = get_scheduler(
             self.optimizer,
-            self.training_args
+            self.training_args,
+            progress_fn=lambda: self.data_progress,
         )
         return self.optimizer, self.scheduler
 
@@ -570,10 +606,19 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             logger.info(f"{self.color.red}load checkpoint at step {self.global_step}{self.color.reset}")
         return self.optimizer, self.scheduler
 
+    def update_data_progress(self):
+        """Global pages consumed (used in examples or skipped) / training-split pages.
+        Comic metric totals are checkpointed, so progress also survives resume."""
+        total = self.comic_metrics.total
+        local = total["page_pairs"] + sum(v for k, v in total.items() if k.startswith("skips/"))
+        pages = torch.tensor(float(local), dtype=torch.float64, device=self.device)
+        if self.dp_mesh is not None:
+            torch.distributed.all_reduce(pages, group=self.dp_mesh.get_group())
+        self.data_progress = min(1.0, pages.item() / self.total_train_pages)
+
     def may_save(self):
-        if self.global_step % self.training_args.save_steps == 0:
-            return True
-        return False
+        return (self.global_step % self.training_args.save_steps == 0
+                or self.global_step in self.training_args.extra_save_steps)
 
     def batch_generator(self):
         data_iter = iter(self.data_loader)
@@ -614,7 +659,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         from train.step import forward_backward
 
         s_model = time.perf_counter()
-        accumulated, local_tokens, denom = forward_backward(
+        accumulated, local_count, denom = forward_backward(
             self.model,
             batches,
             dp_group=self.dp_mesh,
@@ -623,6 +668,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             loss_chunks=self.training_args.loss_chunks,
             compile_loss=self.training_args.compile,
             parallel_dims=self.parallel_dims,
+            loss_normalization=self.training_args.loss_normalization,
         )
         self.fwd_bwd_time = time.perf_counter() - s_model
 
@@ -657,10 +703,10 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         if self.wandb_args.log_topk and self.global_step % topk_interval == 0:
             gathered = self._gather_perf(time_delta)
 
-        # `accumulated` is local_sum / global_tokens, so the SUM over DP is the exact
+        # `accumulated` is local_sum / global count (tokens or examples), so the SUM over DP is the exact
         # global mean. `_stage_log` divides its summed slot by dp_size, hence * dp.
-        # The max slot gets this rank's own per-token mean.
-        local_mean = accumulated * denom / max(local_tokens, 1)
+        # The max slot gets this rank's own mean (per token or per example).
+        local_mean = accumulated * denom / max(local_count, 1)
         self._flush_log()
         self._stage_log(accumulated * self.dp_size, lr, time_delta, gathered, loss_max=local_mean)
 
@@ -783,6 +829,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             "train_step_delta": self.train_step_delta,
             "fwd_bwd_time": self.fwd_bwd_time,
             "data_time_delta": self.data_time_delta,
+            "data_progress": self.data_progress,
             # cost of the flush that ran immediately before this stage
             "log_wait": self._log_wait,
             "log_emit": self._log_emit,
@@ -858,6 +905,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             "train/assistant_tokens_seen": global_assistant_tokens,
             "train/num_samples": global_samples,
             "train/lr": rec["lr"],
+            "train/data_progress": rec["data_progress"],
             "train/grad_norm": grad_norm,
             "train/batch_efficiency": batch_efficiency,
 
@@ -958,8 +1006,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         with prof_ctx as prof:
             
             # training loop
-            while (self.training_args.until_data_exhausted
-                   or self.global_step < self.training_args.total_steps):
+            by_data = self.training_args.until_data_exhausted or self.training_args.data_passes > 0
+            while by_data or self.global_step < self.training_args.total_steps:
                 self.micro_step += 1
 
                 if self.debug_mode and not _cprof_active and self.global_step >= _CPROF_START:
@@ -1016,6 +1064,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
 
                 # this is a flag because of grad_accm
                 if optimizer_updated:
+                    if self.total_train_pages:
+                        self.update_data_progress()
                     scheduler.step()
 
                     if _cprof_active and self.global_step >= _CPROF_STOP:
@@ -1023,10 +1073,10 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                         _cprof_active = False
                         dump_cprofile(_cprof, self.training_args.output_dir, self.rank())
 
+                    from train.validation import validation_due
                     if self.data_args.val_every > 0 and (
-                        self.global_step % self.data_args.val_every == 0
-                        or (not self.training_args.until_data_exhausted
-                            and self.global_step == self.training_args.total_steps)
+                        validation_due(self.global_step, self.data_args)
+                        or (not by_data and self.global_step == self.training_args.total_steps)
                     ):
                         from train.validation import validate
                         self._flush_log()
@@ -1037,6 +1087,13 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                     if (self.may_save() or (self.training_args.save_best_checkpoint
                                            and self._last_validation_step == self.global_step)):
                         self.save_checkpoint()
+                    if self.training_args.data_passes > 0 and self.data_progress >= 1.0:
+                        # Same all-reduced value on every rank, so all ranks stop together.
+                        self._full_pass_complete = True
+                        if self.if_log_rank():
+                            logger.info(f"{self.training_args.data_passes:g} data pass(es) reached at step "
+                                        f"{self.global_step}; stopping")
+                        break
 
         self.end_run()
 
@@ -1050,7 +1107,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             self._last_validation_step = self.global_step
             # A terminal validation can promote an already saved final step.
             self._last_saved_step = None
-        if self.if_log_rank() and self.training_args.until_data_exhausted:
+        if self.if_log_rank() and (self.training_args.until_data_exhausted or self.training_args.data_passes > 0):
             logger.info(f"finite training pass exhausted on all ranks: {self._full_pass_complete}")
             wandb.log({"data/full_pass_complete": int(self._full_pass_complete)},
                       step=self.global_step, commit=False)

@@ -1,0 +1,712 @@
+{
+  "version": 1,
+  "description": "Meaning-preserving paraphrases of the frozen task catalog's question templates (task_catalog_v1), written once offline. Keys are the exact catalog templates; every paraphrase keeps the same placeholders, and single-page paraphrases end with {note}. The loader samples them at load time; the dataset and catalog are unchanged.",
+  "single": {
+    "Are the two indicated character appearances the same identity?{note}": [
+      "Do the two indicated character appearances belong to the same character?{note}",
+      "Are both indicated appearances of one and the same character?{note}",
+      "Decide whether the two indicated character appearances share the same identity.{note}",
+      "Is the character in the first indicated appearance the same as in the second?{note}"
+    ],
+    "Arrange the supplied {p0} region IDs in {p1}.{note}": [
+      "Order the supplied {p0} region IDs in {p1}.{note}",
+      "Put the given {p0} region IDs in {p1}.{note}",
+      "Sort the provided {p0} region IDs in {p1}.{note}",
+      "List the supplied {p0} region IDs in {p1}.{note}"
+    ],
+    "Choose the description that matches the indicated panel. Return its option key.{note}": [
+      "Pick the option that describes the indicated panel and return its key.{note}",
+      "Which option describes the indicated panel? Return its option key.{note}",
+      "Select the matching description for the indicated panel and answer with its option key.{note}",
+      "Return the option key of the description that fits the indicated panel.{note}"
+    ],
+    "Classify whether the indicated text is essential.{note}": [
+      "Decide whether the indicated text is essential.{note}",
+      "Determine if the indicated text is essential.{note}",
+      "Is the indicated text essential or not?{note}",
+      "Label the indicated text as essential or not essential.{note}"
+    ],
+    "Cluster all character appearances by page-local identity.{note}": [
+      "Group every character appearance on this page by identity.{note}",
+      "Cluster the character appearances on this page so that each group is one character.{note}",
+      "Partition all character appearances into identity groups within this page.{note}",
+      "Sort the character appearances into groups, one group per character on this page.{note}"
+    ],
+    "Count the distinct characters, counting repeated appearances once.{note}": [
+      "How many different characters appear, counting each character once?{note}",
+      "Count the unique characters on this page; repeated appearances count once.{note}",
+      "Give the number of distinct characters, ignoring repeated appearances.{note}",
+      "How many individual characters are there, if each character is counted only once?{note}"
+    ],
+    "Count the {p0} on the page.{note}": [
+      "Count the {p0} on this page.{note}",
+      "How many {p0} does this page contain?{note}",
+      "Give the total number of {p0} on the page.{note}",
+      "Report how many {p0} appear on the page.{note}"
+    ],
+    "Describe a plausible scene for the hidden panel using the visible panels as context.{note}": [
+      "Using the visible panels as context, describe what the hidden panel could show.{note}",
+      "Suggest a plausible description of the hidden panel based on the visible panels.{note}",
+      "Based on the visible panels, imagine and describe the content of the hidden panel.{note}",
+      "Describe a scene that could fit the hidden panel, given the visible panels.{note}"
+    ],
+    "Describe all referenced panels, paired with their boxes.{note}": [
+      "Describe every referenced panel together with its box.{note}",
+      "For each referenced panel, give a description and its box.{note}",
+      "Pair each referenced panel's box with a description of the panel.{note}",
+      "Provide a description and the box for all referenced panels.{note}"
+    ],
+    "Describe each supplied panel and give its box.{note}": [
+      "For every supplied panel, give a description and its box.{note}",
+      "Describe the supplied panels one by one, each with its box.{note}",
+      "Give each supplied panel's box together with a description of it.{note}",
+      "Provide a description and the box for each supplied panel.{note}"
+    ],
+    "Describe the full page structure with boxes, transcriptions and available annotation relationships.{note}": [
+      "Give the full structure of the page: boxes, transcriptions and the available annotation relationships.{note}",
+      "Describe the complete page structure, including boxes, transcriptions and available relationships between annotations.{note}",
+      "Return the page structure with all boxes, transcriptions and available annotation relationships.{note}",
+      "Lay out the full page structure: regions with boxes, their transcriptions and the available relationships.{note}"
+    ],
+    "Describe the indicated panel.{note}": [
+      "What does the indicated panel show?{note}",
+      "Give a description of the indicated panel.{note}",
+      "Explain what is happening in the indicated panel.{note}",
+      "Write a description of the indicated panel.{note}"
+    ],
+    "Describe the panel immediately {p0} the reference panel in reading order.{note}": [
+      "Describe the panel that comes immediately {p0} the reference panel in reading order.{note}",
+      "In reading order, what does the panel immediately {p0} the reference panel show?{note}",
+      "Give a description of the panel directly {p0} the reference panel in reading order.{note}",
+      "Following reading order, describe the panel right {p0} the reference panel.{note}"
+    ],
+    "Describe this comic page.{note}": [
+      "Give a description of this comic page.{note}",
+      "What happens on this comic page?{note}",
+      "Describe what this comic page shows.{note}",
+      "Write a description of this comic page.{note}"
+    ],
+    "Do these two regions show the same character?{note}": [
+      "Is the same character shown in both regions?{note}",
+      "Do both regions depict one and the same character?{note}",
+      "Are these two regions the same character?{note}",
+      "Decide whether the two regions show the same character.{note}"
+    ],
+    "Does the indicated region have the essential-text label?{note}": [
+      "Is the indicated region labeled as essential text?{note}",
+      "Does the indicated region carry the essential-text label?{note}",
+      "Is the essential-text label assigned to the indicated region?{note}",
+      "Check whether the indicated region is labeled essential text.{note}"
+    ],
+    "Find all {p0} and return their boxes.{note}": [
+      "Find every {p0} and give their boxes.{note}",
+      "Locate all {p0} and return the boxes.{note}",
+      "Return the boxes of all {p0}.{note}",
+      "Detect all {p0} and provide their bounding boxes.{note}"
+    ],
+    "Find the described panel and give its bounding box.{note}": [
+      "Locate the panel that matches the description and return its bounding box.{note}",
+      "Which panel matches the description? Give its bounding box.{note}",
+      "Return the bounding box of the panel the description refers to.{note}",
+      "Find the panel described and provide its box.{note}"
+    ],
+    "Find the other occurrences of this character, excluding the reference box.{note}": [
+      "Locate every other appearance of this character, not including the reference box.{note}",
+      "Return the boxes of this character's other appearances, excluding the reference box.{note}",
+      "Find all further appearances of this character apart from the reference box.{note}",
+      "Where else does this character appear? Exclude the reference box.{note}"
+    ],
+    "Find the {p0} in this page.{note}": [
+      "Locate the {p0} on this page.{note}",
+      "Find all {p0} on this page.{note}",
+      "Where are the {p0} on this page?{note}",
+      "Detect the {p0} on this page.{note}"
+    ],
+    "Find {p0}; provide their bounding boxes.{note}": [
+      "Locate {p0} and give their bounding boxes.{note}",
+      "Return the bounding boxes for {p0}.{note}",
+      "Provide bounding boxes for {p0}.{note}",
+      "Find {p0} and return their boxes.{note}"
+    ],
+    "Give a caption for the panel directly {p0} the reference in reading order.{note}": [
+      "Caption the panel directly {p0} the reference in reading order.{note}",
+      "Write a caption for the panel immediately {p0} the reference in reading order.{note}",
+      "In reading order, give a caption for the panel right {p0} the reference.{note}",
+      "Provide a caption for the panel that comes directly {p0} the reference in reading order.{note}"
+    ],
+    "Give a caption for this comic page.{note}": [
+      "Write a caption for this comic page.{note}",
+      "Caption this comic page.{note}",
+      "Provide a caption describing this comic page.{note}",
+      "What caption fits this comic page?{note}"
+    ],
+    "Give bounding boxes for every {p0} region.{note}": [
+      "Return a bounding box for each {p0} region.{note}",
+      "Provide the bounding boxes of all {p0} regions.{note}",
+      "Give the box of every {p0} region.{note}",
+      "List bounding boxes for all {p0} regions.{note}"
+    ],
+    "Give bounding boxes for {p0}.{note}": [
+      "Return bounding boxes for {p0}.{note}",
+      "Provide the bounding boxes of {p0}.{note}",
+      "Give the boxes for {p0}.{note}",
+      "List the bounding boxes for {p0}.{note}"
+    ],
+    "Give the box for panel {p0}.{note}": [
+      "Return the box of panel {p0}.{note}",
+      "Provide the bounding box for panel {p0}.{note}",
+      "What is the box of panel {p0}?{note}",
+      "Locate panel {p0} and give its box.{note}"
+    ],
+    "Give the box of the panel directly {p0} this panel in reading order.{note}": [
+      "Return the box of the panel immediately {p0} this panel in reading order.{note}",
+      "In reading order, give the box of the panel right {p0} this panel.{note}",
+      "Locate the panel directly {p0} this panel in reading order and give its box.{note}",
+      "Provide the bounding box of the panel that comes directly {p0} this panel in reading order.{note}"
+    ],
+    "Give the boxes of all {p0}.{note}": [
+      "Return the boxes of all {p0}.{note}",
+      "Provide bounding boxes for all {p0}.{note}",
+      "List the boxes of every {p0}.{note}",
+      "Give bounding boxes for each of the {p0}.{note}"
+    ],
+    "Give the complete transcript in {p0}.{note}": [
+      "Transcribe all text on the page in {p0}.{note}",
+      "Provide the full transcript in {p0}.{note}",
+      "Write out the complete transcript in {p0}.{note}",
+      "Return the whole page transcript in {p0}.{note}"
+    ],
+    "Give the number of character identity groups on this page.{note}": [
+      "How many character identity groups are on this page?{note}",
+      "Count the character identity groups on this page.{note}",
+      "Report the number of distinct character identity groups on this page.{note}",
+      "How many identity groups of characters does this page have?{note}"
+    ],
+    "Give the number of {p0}.{note}": [
+      "How many {p0} are there?{note}",
+      "Count the {p0}.{note}",
+      "Report the number of {p0}.{note}",
+      "Give the count of {p0}.{note}"
+    ],
+    "Give the transcript for {p0}.{note}": [
+      "Transcribe {p0}.{note}",
+      "Provide the transcript of {p0}.{note}",
+      "Write out the text of {p0}.{note}",
+      "Return the transcription for {p0}.{note}"
+    ],
+    "Give {p0} from the reference panel.{note}": [
+      "Return {p0} from the reference panel.{note}",
+      "Provide {p0} of the reference panel.{note}",
+      "From the reference panel, give {p0}.{note}",
+      "Transcribe {p0} from the reference panel.{note}"
+    ],
+    "Group all character boxes by identity within this page.{note}": [
+      "Group the character boxes on this page by identity.{note}",
+      "Organize all character boxes on this page into identity groups.{note}",
+      "Cluster the character boxes of this page so each group is one character.{note}",
+      "Split all character boxes on this page into groups of the same character.{note}"
+    ],
+    "How is region A positioned relative to B? List strictly separated directions: left, right, above, below; use overlap only if A and B are identical.{note}": [
+      "Where is region A relative to B? List the strictly separated directions among left, right, above, below; use overlap only if A and B are identical.{note}",
+      "Give the position of region A relative to B as strictly separated directions (left, right, above, below); answer overlap only if A and B are identical.{note}",
+      "Relative to B, in which strictly separated directions is region A: left, right, above, below? Use overlap only if A and B are identical.{note}",
+      "Describe where region A lies relative to B using strictly separated directions from left, right, above, below; overlap only if A and B are identical.{note}"
+    ],
+    "How many distinct character identities appear on this page?{note}": [
+      "How many different characters are on this page?{note}",
+      "Count the distinct character identities on this page.{note}",
+      "Give the number of unique character identities on this page.{note}",
+      "How many separate character identities does this page show?{note}"
+    ],
+    "How many {p0} are on this page?{note}": [
+      "Count the {p0} on this page.{note}",
+      "How many {p0} does this page have?{note}",
+      "What is the number of {p0} on this page?{note}",
+      "Give the number of {p0} on this page.{note}"
+    ],
+    "Is this text region essential?{note}": [
+      "Is the text in this region essential?{note}",
+      "Does this text region contain essential text?{note}",
+      "Decide whether this text region is essential.{note}",
+      "Is this region's text essential?{note}"
+    ],
+    "Is this the same character in both boxes?{note}": [
+      "Do both boxes contain the same character?{note}",
+      "Is one and the same character shown in the two boxes?{note}",
+      "Are the characters in both boxes the same?{note}",
+      "Do the two boxes show the same character?{note}"
+    ],
+    "List the separated directions of A relative to B (left, right, above, below), or overlap if A and B are identical.{note}": [
+      "Give the separated directions of A relative to B (left, right, above, below), or overlap if A and B are identical.{note}",
+      "Which separated directions describe A relative to B (left, right, above, below)? Answer overlap if A and B are identical.{note}",
+      "State the separated directions of A with respect to B (left, right, above, below), or overlap if A and B are identical.{note}",
+      "Return the separated directions of A relative to B among left, right, above, below, or overlap if A and B are identical.{note}"
+    ],
+    "Locate all other appearances of the indicated character on this page. Return a list of boxes.{note}": [
+      "Find every other appearance of the indicated character on this page and return a list of boxes.{note}",
+      "Return a list of boxes for all other appearances of the indicated character on this page.{note}",
+      "Where else does the indicated character appear on this page? Return a list of boxes.{note}",
+      "Locate the indicated character's other appearances on this page as a list of boxes.{note}"
+    ],
+    "Locate all {p0} on this page. Return their bounding boxes.{note}": [
+      "Find all {p0} on this page and return their bounding boxes.{note}",
+      "Detect every {p0} on this page. Give their bounding boxes.{note}",
+      "Return the bounding boxes of all {p0} on this page.{note}",
+      "Locate every {p0} on this page and provide their bounding boxes.{note}"
+    ],
+    "Locate all {p0} on this page.{note}": [
+      "Find all {p0} on this page.{note}",
+      "Detect every {p0} on this page.{note}",
+      "Where are all the {p0} on this page?{note}",
+      "Locate every {p0} on this page.{note}"
+    ],
+    "Locate and transcribe all page text.{note}": [
+      "Find and transcribe all text on the page.{note}",
+      "Transcribe all page text and give where each text is.{note}",
+      "Locate every text on the page and transcribe it.{note}",
+      "Give the location and transcription of all page text.{note}"
+    ],
+    "Locate panel {p0}. Return its box.{note}": [
+      "Find panel {p0} and return its box.{note}",
+      "Return the box of panel {p0}.{note}",
+      "Where is panel {p0}? Give its box.{note}",
+      "Locate panel {p0} and provide its bounding box.{note}"
+    ],
+    "Locate the next panel after this region.{note}": [
+      "Find the panel that comes next after this region.{note}",
+      "Return the box of the next panel after this region.{note}",
+      "Where is the panel following this region?{note}",
+      "Locate the panel that follows this region.{note}"
+    ],
+    "Locate the panel immediately {p0} the reference panel in reading order.{note}": [
+      "Find the panel immediately {p0} the reference panel in reading order.{note}",
+      "In reading order, locate the panel right {p0} the reference panel.{note}",
+      "Return the box of the panel directly {p0} the reference panel in reading order.{note}",
+      "Which panel is immediately {p0} the reference panel in reading order? Locate it.{note}"
+    ],
+    "Locate the panel matching this description.{note}": [
+      "Find the panel that matches this description.{note}",
+      "Which panel matches this description? Locate it.{note}",
+      "Return the box of the panel described here.{note}",
+      "Locate the panel this description refers to.{note}"
+    ],
+    "Locate the text regions linked to this {p0}.{note}": [
+      "Find the text regions linked to this {p0}.{note}",
+      "Return the boxes of the text regions linked to this {p0}.{note}",
+      "Which text regions are linked to this {p0}? Locate them.{note}",
+      "Locate every text region linked to this {p0}.{note}"
+    ],
+    "Locate the {p0}(s) associated with this text region.{note}": [
+      "Find the {p0}(s) associated with this text region.{note}",
+      "Return the boxes of the {p0}(s) linked to this text region.{note}",
+      "Which {p0}(s) belong to this text region? Locate them.{note}",
+      "Locate all {p0}(s) associated with this text region.{note}"
+    ],
+    "Locate {p0}. Return their boxes in that order.{note}": [
+      "Find {p0}. Give their boxes in that order.{note}",
+      "Return the boxes of {p0}, in that order.{note}",
+      "Locate {p0} and list their boxes in that order.{note}",
+      "Provide the boxes of {p0} in that order.{note}"
+    ],
+    "One panel is covered in black. Infer a possible description of its content from the visible page.{note}": [
+      "A panel is blacked out. Using the visible page, infer what it might show.{note}",
+      "One panel is hidden in black. Describe its possible content based on the rest of the page.{note}",
+      "A panel has been covered in black. From the visible page, suggest a possible description of it.{note}",
+      "One panel is masked in black; infer a plausible description of it from the visible page.{note}"
+    ],
+    "Parse all available page annotations, using category-local zero-based indices for relations.{note}": [
+      "Parse every available annotation on the page, using zero-based indices local to each category for relations.{note}",
+      "Extract all available page annotations; relations use zero-based indices within each category.{note}",
+      "Return all available page annotations, with relations given by category-local zero-based indices.{note}",
+      "Parse the page's available annotations, indexing relations from zero within each category.{note}"
+    ],
+    "Read all page text in {p0}.{note}": [
+      "Read all the text on the page in {p0}.{note}",
+      "Transcribe the page's text in {p0}.{note}",
+      "Give all page text in {p0}.{note}",
+      "Write out all text on the page in {p0}.{note}"
+    ],
+    "Read the text in this box.{note}": [
+      "What does the text in this box say?{note}",
+      "Transcribe the text inside this box.{note}",
+      "Read out the text within this box.{note}",
+      "Give the text contained in this box.{note}"
+    ],
+    "Read {p0} in this panel.{note}": [
+      "Transcribe {p0} in this panel.{note}",
+      "Give {p0} in this panel.{note}",
+      "Read out {p0} within this panel.{note}",
+      "Write out {p0} in this panel.{note}"
+    ],
+    "Read {p0}. Separate regions with newlines.{note}": [
+      "Transcribe {p0}, one region per line.{note}",
+      "Read {p0}, putting each region on its own line.{note}",
+      "Give {p0}, separating regions with newlines.{note}",
+      "Write out {p0}; separate the regions with newlines.{note}"
+    ],
+    "Return all OCR text and its bounding boxes.{note}": [
+      "Give all OCR text together with its bounding boxes.{note}",
+      "Return every OCR text with its bounding box.{note}",
+      "Provide the OCR text and the bounding box of each text.{note}",
+      "List all OCR text along with bounding boxes.{note}"
+    ],
+    "Return all groups of boxes showing the same character on this page.{note}": [
+      "Give every group of boxes that show the same character on this page.{note}",
+      "Return the groups of boxes on this page, one group per character.{note}",
+      "List all groups of boxes depicting the same character on this page.{note}",
+      "Provide each group of same-character boxes on this page.{note}"
+    ],
+    "Return all strictly separated directions of A relative to B: left, right, above, below. Return overlap only if A and B are identical.{note}": [
+      "Give every strictly separated direction of A relative to B: left, right, above, below. Answer overlap only if A and B are identical.{note}",
+      "List all strictly separated directions of A with respect to B (left, right, above, below); return overlap only if A and B are identical.{note}",
+      "Which strictly separated directions hold for A relative to B: left, right, above, below? Return overlap only if A and B are identical.{note}",
+      "Return each strictly separated direction of A relative to B among left, right, above, below; overlap only if A and B are identical.{note}"
+    ],
+    "Return all text boxes associated with the indicated {p0}.{note}": [
+      "Give all text boxes linked to the indicated {p0}.{note}",
+      "Return every text box associated with the indicated {p0}.{note}",
+      "Which text boxes belong to the indicated {p0}? Return them.{note}",
+      "List the text boxes associated with the indicated {p0}.{note}"
+    ],
+    "Return descriptions and locations of the supplied panels.{note}": [
+      "Give a description and the location of each supplied panel.{note}",
+      "Describe the supplied panels and return their locations.{note}",
+      "Provide descriptions and boxes for the supplied panels.{note}",
+      "For the supplied panels, return their descriptions and locations.{note}"
+    ],
+    "Return the box of the following panel.{note}": [
+      "Give the box of the panel that follows.{note}",
+      "Return the bounding box of the next panel.{note}",
+      "Locate the following panel and give its box.{note}",
+      "Provide the box of the next panel.{note}"
+    ],
+    "Return the boxes of the {p0}(s) linked to the indicated text.{note}": [
+      "Give the boxes of the {p0}(s) linked to the indicated text.{note}",
+      "Return the boxes of every {p0}(s) associated with the indicated text.{note}",
+      "Locate the {p0}(s) linked to the indicated text and return their boxes.{note}",
+      "Which {p0}(s) are linked to the indicated text? Return their boxes.{note}"
+    ],
+    "Return the candidate IDs in {p0} for this page.{note}": [
+      "Give the candidate IDs in {p0} for this page.{note}",
+      "Order the candidate IDs in {p0} for this page.{note}",
+      "List the candidate IDs in {p0} for this page.{note}",
+      "Sort the candidate IDs in {p0} for this page.{note}"
+    ],
+    "Return the complete page structure: regions, boxes, OCR, character identity groups, essential-text labels, text links and available reading order. Indices are zero-based within each category.{note}": [
+      "Give the full page structure: regions, boxes, OCR, character identity groups, essential-text labels, text links and the available reading order. Indices are zero-based within each category.{note}",
+      "Return the whole page structure, including regions, boxes, OCR, character identity groups, essential-text labels, text links and available reading order. Use zero-based indices within each category.{note}",
+      "Provide the complete page structure (regions, boxes, OCR, character identity groups, essential-text labels, text links, available reading order). Indices start at zero within each category.{note}",
+      "Describe the page structure in full: regions, boxes, OCR, character identity groups, essential-text labels, text links and available reading order, with zero-based indices per category.{note}"
+    ],
+    "Select this panel's matching description from the options.{note}": [
+      "Choose the option that matches this panel.{note}",
+      "Which option describes this panel? Select it.{note}",
+      "Pick the matching description for this panel from the options.{note}",
+      "From the options, select the description of this panel.{note}"
+    ],
+    "Sort these {p0} using {p1}; answer with the IDs.{note}": [
+      "Order these {p0} using {p1} and answer with the IDs.{note}",
+      "Arrange these {p0} using {p1}; give the IDs.{note}",
+      "Put these {p0} in {p1}, answering with the IDs.{note}",
+      "Using {p1}, sort these {p0} and return the IDs.{note}"
+    ],
+    "Transcribe every text region and give its box.{note}": [
+      "Transcribe each text region and give its box.{note}",
+      "For every text region, give its transcription and its box.{note}",
+      "Return the text and box of each text region.{note}",
+      "Read every text region and provide its box.{note}"
+    ],
+    "Transcribe the text inside the indicated region exactly.{note}": [
+      "Transcribe exactly the text inside the indicated region.{note}",
+      "Give the exact text inside the indicated region.{note}",
+      "Read the text in the indicated region exactly as written.{note}",
+      "What exactly does the text inside the indicated region say?{note}"
+    ],
+    "Transcribe the whole page in {p0}.{note}": [
+      "Transcribe all text on the page in {p0}.{note}",
+      "Give the transcript of the whole page in {p0}.{note}",
+      "Write out the entire page's text in {p0}.{note}",
+      "Read the whole page in {p0}.{note}"
+    ],
+    "Transcribe {p0} within the indicated panel.{note}": [
+      "Transcribe {p0} in the indicated panel.{note}",
+      "Give {p0} within the indicated panel.{note}",
+      "Read {p0} inside the indicated panel.{note}",
+      "Write out {p0} within the indicated panel.{note}"
+    ],
+    "Transcribe {p0}, one region per line.{note}": [
+      "Transcribe {p0}, with one region on each line.{note}",
+      "Read {p0}, one region per line.{note}",
+      "Give {p0}, putting each region on a new line.{note}",
+      "Write out {p0} with one region per line.{note}"
+    ],
+    "Using the surrounding comic context, suggest what might happen in the blacked-out panel.{note}": [
+      "Based on the surrounding comic context, suggest what could happen in the blacked-out panel.{note}",
+      "Given the rest of the page, describe what might be happening in the blacked-out panel.{note}",
+      "From the surrounding panels, infer a possible scene for the blacked-out panel.{note}",
+      "Use the comic context around it to suggest what the blacked-out panel might show.{note}"
+    ],
+    "What does the indicated text region say?{note}": [
+      "Read the indicated text region.{note}",
+      "Transcribe the indicated text region.{note}",
+      "What is written in the indicated text region?{note}",
+      "Give the text of the indicated text region.{note}"
+    ],
+    "What happens in the panel just {p0} this panel in reading order?{note}": [
+      "Describe the panel just {p0} this panel in reading order.{note}",
+      "In reading order, what is shown in the panel right {p0} this panel?{note}",
+      "What does the panel directly {p0} this panel in reading order show?{note}",
+      "Explain what happens in the panel immediately {p0} this panel in reading order.{note}"
+    ],
+    "What is depicted in the indicated panel?{note}": [
+      "What does the indicated panel depict?{note}",
+      "Describe what the indicated panel shows.{note}",
+      "What is shown in the indicated panel?{note}",
+      "Explain the content of the indicated panel.{note}"
+    ],
+    "What is the bounding box of panel {p0}?{note}": [
+      "Give the bounding box of panel {p0}.{note}",
+      "Where is panel {p0}? Return its bounding box.{note}",
+      "Return the box of panel {p0}.{note}",
+      "Provide the bounding box for panel {p0}.{note}"
+    ],
+    "Which candidate caption belongs to this panel? Answer with its option key.{note}": [
+      "Which candidate caption fits this panel? Give its option key.{note}",
+      "Choose the candidate caption for this panel and answer with its option key.{note}",
+      "Select the caption that belongs to this panel; return its option key.{note}",
+      "Answer with the option key of the candidate caption that matches this panel.{note}"
+    ],
+    "Which other regions show the same character as the reference? Return their boxes.{note}": [
+      "Which other regions depict the same character as the reference? Give their boxes.{note}",
+      "Return the boxes of the other regions showing the reference character.{note}",
+      "Find the other regions with the same character as the reference and return their boxes.{note}",
+      "Where else does the reference character appear? Return those boxes.{note}"
+    ],
+    "Which panel comes immediately after the indicated panel in reading order? Return its box.{note}": [
+      "Which panel follows the indicated panel in reading order? Give its box.{note}",
+      "Return the box of the panel right after the indicated panel in reading order.{note}",
+      "In reading order, which panel comes directly after the indicated panel? Return its box.{note}",
+      "Locate the panel immediately after the indicated panel in reading order and give its box.{note}"
+    ],
+    "Which panel comes just {p0} the reference in reading order? Return its box.{note}": [
+      "Which panel is right {p0} the reference in reading order? Give its box.{note}",
+      "Return the box of the panel just {p0} the reference in reading order.{note}",
+      "In reading order, which panel comes directly {p0} the reference? Return its box.{note}",
+      "Locate the panel immediately {p0} the reference in reading order and return its box.{note}"
+    ],
+    "Which panel does the supplied description refer to? Return its box.{note}": [
+      "Which panel matches the supplied description? Give its box.{note}",
+      "Return the box of the panel the supplied description refers to.{note}",
+      "Find the panel described by the supplied description and return its box.{note}",
+      "Locate the panel referred to by the supplied description and give its box.{note}"
+    ],
+    "Which text regions are linked to this {p0}?{note}": [
+      "Which text regions belong to this {p0}?{note}",
+      "Find the text regions linked to this {p0}.{note}",
+      "What text regions are associated with this {p0}?{note}",
+      "Return the text regions linked to this {p0}.{note}"
+    ],
+    "Which {p0} boxes are linked to this text region?{note}": [
+      "Which {p0} boxes belong to this text region?{note}",
+      "Return the {p0} boxes linked to this text region.{note}",
+      "Find the {p0} boxes associated with this text region.{note}",
+      "What {p0} boxes are linked to this text region?{note}"
+    ],
+    "Write a caption for this panel region.{note}": [
+      "Caption this panel region.{note}",
+      "Give a caption for this panel region.{note}",
+      "Write a short description of this panel region.{note}",
+      "Provide a caption describing this panel region.{note}"
+    ],
+    "Write a description of the scene and events on this page.{note}": [
+      "Describe the scene and the events on this page.{note}",
+      "What scene and events does this page show?{note}",
+      "Give a description of the setting and what happens on this page.{note}",
+      "Explain the scene and events depicted on this page.{note}"
+    ]
+  },
+  "multi": {
+    "sequence_counting": {
+      "How many {category} appear across all pages?": [
+        "Count the {category} across all pages.",
+        "What is the total number of {category} over all pages?",
+        "How many {category} are there in all the pages combined?",
+        "Give the total count of {category} across these pages."
+      ],
+      "Count all {category} in these pages.": [
+        "Count every {category} in these pages.",
+        "How many {category} do these pages contain in total?",
+        "Give the total number of {category} in these pages.",
+        "Report how many {category} appear in these pages."
+      ]
+    },
+    "sequence_page_counts": {
+      "Give the number of {category} on each page, in page order.": [
+        "For each page, in page order, give the number of {category}.",
+        "Count the {category} on every page, listing the counts in page order.",
+        "How many {category} does each page have? Answer in page order.",
+        "List the count of {category} for each page, in page order."
+      ],
+      "Count {category} separately for each page.": [
+        "Count the {category} on each page separately.",
+        "Give a separate count of {category} for every page.",
+        "For every page, count its {category} separately.",
+        "Report the number of {category} page by page."
+      ]
+    },
+    "sequence_comparison": {
+      "Which pages have the most {category}? Include all ties.": [
+        "Which pages contain the most {category}? Include every tie.",
+        "Find the pages with the highest number of {category}, including ties.",
+        "List all pages that have the most {category}, ties included.",
+        "Which pages have the largest count of {category}? Include all tied pages."
+      ],
+      "Identify every page with the highest count of {category}.": [
+        "Find every page with the highest number of {category}.",
+        "List all pages that have the most {category}.",
+        "Which pages reach the highest count of {category}? List all of them.",
+        "Identify all pages tied for the most {category}."
+      ]
+    },
+    "sequence_captioning": {
+      "Describe page {page} in this sequence.": [
+        "Give a description of page {page} in this sequence.",
+        "What happens on page {page} of this sequence?",
+        "Describe what page {page} of this sequence shows.",
+        "Write a description of page {page} in this sequence."
+      ],
+      "Give a description of page {page} only.": [
+        "Describe only page {page}.",
+        "Write a description of page {page} alone.",
+        "What does page {page} show? Describe that page only.",
+        "Provide a description of page {page}, ignoring the other pages."
+      ]
+    },
+    "sequence_transcription": {
+      "Transcribe text regions {range} on page {page} in reading order.": [
+        "Transcribe text regions {range} of page {page}, in reading order.",
+        "On page {page}, transcribe text regions {range} in reading order.",
+        "Read text regions {range} on page {page} in reading order.",
+        "Give the text of regions {range} on page {page}, in reading order."
+      ],
+      "Read text regions {range} in reading order on page {page} only.": [
+        "Read text regions {range} in reading order, on page {page} only.",
+        "Only on page {page}, read text regions {range} in reading order.",
+        "Transcribe text regions {range} in reading order from page {page} only.",
+        "Give text regions {range} in reading order, using page {page} only."
+      ]
+    },
+    "sequence_localization": {
+      "Find the panel described as: {description}": [
+        "Locate the panel described as: {description}",
+        "Which panel is described as follows? {description}",
+        "Find the panel that matches this description: {description}",
+        "Return the location of the panel described as: {description}"
+      ],
+      "Locate the panel matching this description: {description}": [
+        "Find the panel matching this description: {description}",
+        "Which panel matches this description? {description}",
+        "Locate the panel that fits this description: {description}",
+        "Return the location of the panel matching this description: {description}"
+      ]
+    },
+    "sequence_navigation": {
+      "Locate the panel immediately after the last panel on page {page}.": [
+        "Find the panel that comes right after the last panel on page {page}.",
+        "Locate the panel directly following the last panel of page {page}.",
+        "Which panel comes immediately after the last panel on page {page}? Locate it.",
+        "Return the location of the panel just after the last panel on page {page}."
+      ],
+      "Give the location of the first panel on the page following page {page}.": [
+        "Locate the first panel on the page after page {page}.",
+        "Where is the first panel of the page that follows page {page}?",
+        "Find the first panel on the page following page {page}.",
+        "Return the location of the first panel on the page after page {page}."
+      ]
+    },
+    "sequence_panel_masked_caption": {
+      "Infer a possible description of the blacked-out panel on page {page} using the visible comic context.": [
+        "Using the visible comic context, infer a possible description of the blacked-out panel on page {page}.",
+        "Describe what the blacked-out panel on page {page} might show, based on the visible context.",
+        "Suggest a plausible description of the blacked-out panel on page {page} from the visible comic context.",
+        "From the visible context, infer what could be in the blacked-out panel on page {page}."
+      ],
+      "What might happen in the hidden panel on page {page}? Use the surrounding panels and pages as context.": [
+        "Using the surrounding panels and pages as context, what might happen in the hidden panel on page {page}?",
+        "Suggest what the hidden panel on page {page} could show, using the surrounding panels and pages.",
+        "Based on the surrounding panels and pages, describe a possible scene for the hidden panel on page {page}.",
+        "What could the hidden panel on page {page} contain? Use the surrounding panels and pages as context."
+      ]
+    },
+    "sequence_masked_caption": {
+      "Page 2 is hidden. Infer a possible description of it using pages 1 and 3.": [
+        "Page 2 is hidden. Using pages 1 and 3, infer a possible description of it.",
+        "The second page is hidden; describe what it might show based on pages 1 and 3.",
+        "Page 2 is covered. Suggest a plausible description of it from pages 1 and 3.",
+        "Using pages 1 and 3, infer what the hidden page 2 could contain."
+      ],
+      "Using the visible first and third pages, suggest what could happen on the hidden middle page.": [
+        "Based on the visible first and third pages, suggest what could happen on the hidden middle page.",
+        "From the visible first and third pages, describe a possible scene for the hidden middle page.",
+        "The middle page is hidden; using the first and third pages, suggest what it might show.",
+        "Suggest what happens on the hidden middle page, using the visible first and third pages."
+      ]
+    },
+    "sequence_all_captions": {
+      "Describe each page in order.": [
+        "Describe every page, in order.",
+        "Give a description of each page, following page order.",
+        "In page order, describe each page.",
+        "Write one description for each page, in order."
+      ],
+      "Give one description per page, in page order.": [
+        "Provide one description for each page, in page order.",
+        "Describe each page once, following page order.",
+        "In page order, give a single description per page.",
+        "Write a description of every page, in page order."
+      ]
+    },
+    "sequence_all_panel_captions": {
+      "Describe the supplied panels on each page.": [
+        "Describe the supplied panels page by page.",
+        "Give a description of each supplied panel on every page.",
+        "For each page, describe its supplied panels.",
+        "Describe every supplied panel, page by page."
+      ],
+      "Give descriptions for the referenced panels, grouped by page.": [
+        "Describe the referenced panels, grouped by page.",
+        "Provide a description of each referenced panel, grouped by page.",
+        "Group the descriptions of the referenced panels by page.",
+        "For each page, give descriptions of its referenced panels."
+      ]
+    },
+    "sequence_all_transcription": {
+      "Transcribe all pages in reading order, grouping text by page.": [
+        "Transcribe every page in reading order, grouping the text by page.",
+        "Read all pages in reading order and group the text by page.",
+        "Give the transcript of all pages in reading order, grouped by page.",
+        "Transcribe the text of each page in reading order, keeping it grouped by page."
+      ],
+      "Read all page text, preserving page order and reading order within pages.": [
+        "Read all the text, keeping page order and the reading order within each page.",
+        "Transcribe all page text, preserving page order and reading order inside each page.",
+        "Give all text in page order, with reading order kept within pages.",
+        "Read the text of every page in page order, and in reading order within each page."
+      ]
+    },
+    "sequence_structure": {
+      "Return each page's complete region structure and available annotations. Keep all indices and character identities local to their own page.": [
+        "Give the complete region structure and available annotations of each page. Keep indices and character identities local to each page.",
+        "For every page, return its full region structure and available annotations; indices and character identities stay local to that page.",
+        "Return the region structure and available annotations page by page, keeping all indices and character identities local to their page.",
+        "Provide each page's complete structure and available annotations, with indices and character identities local to the page."
+      ],
+      "Parse each page separately into boxes, OCR and available relations, without merging identities across pages.": [
+        "Parse every page on its own into boxes, OCR and available relations, without merging identities across pages.",
+        "Separately for each page, parse boxes, OCR and available relations; do not merge identities across pages.",
+        "Break each page down into boxes, OCR and available relations, keeping identities separate between pages.",
+        "Parse the pages one by one into boxes, OCR and available relations, never merging identities across pages."
+      ]
+    }
+  }
+}

@@ -44,6 +44,11 @@ The default `--max-pages 0` scans all validation metadata. Do not use a bounded
 scan as evidence of full validation coverage. `--families captioning detection`
 restricts the requested families explicitly for debugging.
 
+Manifests record the answer-format version. Manifests built before the
+instruction-driven formats (`answer_format_version` 2) are rejected with
+"Validation encoding policy changed"; rebuild them with the current code. New
+manifests cycle through `normal`, `list`, `dictionary` and `structured`.
+
 ## Use during training
 
 Transfer the manifest alongside your data. TAR references are relative to the

@@ -17,7 +17,7 @@ cd "${COMIC_MN5_REPO:-/home/uab/uab637759/Comics/vlm-training}"
 export COMIC_MN5_DATASET="${COMIC_MN5_DATASET:-${COMIC_MN5_SCRATCH:-/gpfs/scratch/ehpc543/uab637759/comic-vlm}/datasets/combined_mangasDatasets}"
 export COMIC_CONFIG="${COMIC_MN5_FULL_CONFIG:-configs/mn5/comic_qwen3_5_2b_full_smoke.toml}"
 source scripts/comic_mn5_env.sh
-export COMIC_VAL_MANIFEST="${COMIC_VAL_MANIFEST:-$COMIC_STORAGE/datasets/validation_manifests/combined_mangas_v1_5120.json}"
+export COMIC_VAL_MANIFEST="${COMIC_VAL_MANIFEST:-$COMIC_STORAGE/datasets/validation_manifests/combined_mangas_v2_5120.json}"
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 
 for required in "$COMIC_CONFIG" "$COMIC_DATASET/energon_metadataset.yaml" \

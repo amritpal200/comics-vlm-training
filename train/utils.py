@@ -101,9 +101,29 @@ def dist_all_gather(x: torch.Tensor, group) -> torch.Tensor:
     x = x.contiguous()
     return funcol.all_gather_tensor(x, gather_dim=0, group=group).reshape(-1, x.numel())
 
-def create_WSD_scheduler(optimizer, training_args: TrainArgs):
+def progress_decay_factor(progress: float, ratio: float, min_lr_ratio: float) -> float:
+    """1 until data progress reaches 1 - ratio, then cosine down to min_lr_ratio at 1."""
+    start = 1.0 - ratio
+    if progress <= start:
+        return 1.0
+    fraction = min(1.0, (progress - start) / ratio)
+    return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * fraction))
+
+def create_WSD_scheduler(optimizer, training_args: TrainArgs, progress_fn=None):
     total_steps = training_args.total_steps
     warmup_steps = training_args.warmup_steps
+
+    if training_args.progress_decay_ratio > 0:
+        # Unknown-length pass: warm up by steps, hold, then decay by DATA progress.
+        if progress_fn is None:
+            raise ValueError("progress_decay_ratio needs a data-progress source")
+        ratio, floor = training_args.progress_decay_ratio, training_args.min_lr_ratio
+
+        def progress_lambda(current_step):
+            warm = float(current_step) / float(max(1, warmup_steps)) if current_step < warmup_steps else 1.0
+            return warm * progress_decay_factor(progress_fn(), ratio, floor)
+
+        return LambdaLR(optimizer, progress_lambda)
     
     if training_args.wsd_decay_steps > 0:
         decay_steps = training_args.wsd_decay_steps
@@ -147,9 +167,9 @@ def create_cosine_scheduler(optimizer, training_args: TrainArgs):
 
     return LambdaLR(optimizer, lr_lambda)
 
-def get_scheduler(optimizer, training_args: TrainArgs):
+def get_scheduler(optimizer, training_args: TrainArgs, progress_fn=None):
     if training_args.scheduler_type.lower() == "wsd":
-        return create_WSD_scheduler(optimizer, training_args)
+        return create_WSD_scheduler(optimizer, training_args, progress_fn)
     elif training_args.scheduler_type.lower() == "cosine":
         return create_cosine_scheduler(optimizer, training_args)
     else:

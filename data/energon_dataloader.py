@@ -271,12 +271,23 @@ class PackedBatchEncoder(TaskEncoder):
             mrope += [s.mrope_positions for s in row] + [torch.arange(pad).unsqueeze(-1).expand(-1, 3)]
 
         labels = torch.cat(labels)
+        # Per-example loss normalization (training.loss_normalization="example"):
+        # each supervised token weighs 1/(its example's supervised tokens), so every
+        # example contributes equally regardless of answer length.
+        weights = []
+        for row in rows:
+            for s in row:
+                supervised = s.labels != -100
+                weights.append(supervised.float() / max(int(supervised.sum()), 1))
+            weights.append(torch.zeros(self.row_length - sum(s.length for s in row)))
         batch = {
             "input": torch.cat(input_ids),
             "labels": labels,
             "positions": torch.cat(positions),
             "mrope_positions": torch.cat(mrope),
+            "loss_weights": torch.cat(weights),
             "num_valid_tokens": int((labels != -100).sum()),
+            "num_examples": sum(int((s.labels != -100).any()) for s in samples),
             "num_tokens": sum(s.length for s in samples),
             "num_samples": len(samples),
         }

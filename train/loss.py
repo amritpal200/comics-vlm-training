@@ -17,9 +17,14 @@ from train.parallel.spmd import current_spmd_mesh, spmd_mesh_size
 IGNORE_INDEX = -100
 
 
-def cross_entropy_sum(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Sum of token losses over ``logits[T, V]`` and already-shifted ``labels[T]``."""
-    return F.cross_entropy(logits.float(), labels, reduction="sum", ignore_index=IGNORE_INDEX)
+def cross_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
+                      weights: torch.Tensor | None = None) -> torch.Tensor:
+    """Sum of token losses over ``logits[T, V]`` and already-shifted ``labels[T]``,
+    optionally weighted per token (per-example normalization)."""
+    if weights is None:
+        return F.cross_entropy(logits.float(), labels, reduction="sum", ignore_index=IGNORE_INDEX)
+    losses = F.cross_entropy(logits.float(), labels, reduction="none", ignore_index=IGNORE_INDEX)
+    return (losses * weights).sum()
 
 
 class _LossParallelCrossEntropy(torch.autograd.Function):
@@ -171,13 +176,16 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
 
 
 def vocab_parallel_cross_entropy_sum(
-    logits: torch.Tensor, labels: torch.Tensor, global_vocab_size: int
+    logits: torch.Tensor, labels: torch.Tensor, global_vocab_size: int,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """torchtitan's ``cross_entropy_loss`` under TP: logits are this rank's vocab
     shard (``lm_head`` output ``Shard(-1)``), never gathered."""
-    return _LossParallelCrossEntropy.apply(
-        logits.float(), labels, current_spmd_mesh().get_group("tp"), global_vocab_size
-    )
+    group = current_spmd_mesh().get_group("tp")
+    if weights is None:
+        return _LossParallelCrossEntropy.apply(logits.float(), labels, group, global_vocab_size)
+    losses = _LossParallelCrossEntropy.apply(logits.float(), labels, group, global_vocab_size, "none")
+    return (losses * weights).sum()
 
 
 class _DecoderOutputGradientBackProp(torch.autograd.Function):
@@ -207,8 +215,10 @@ def chunked_loss(
     compile_loss: bool = False,
     global_vocab_size: int | None = None,
     sync_grads: bool = True,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``sum_t CE(lm_head(hidden_t), labels_t) / denom``, computed chunk by chunk.
+    """``sum_t w_t CE(lm_head(hidden_t), labels_t) / denom`` (``w_t = 1`` without
+    ``weights``), computed chunk by chunk.
 
     Each chunk: lm_head -> fp32 CE -> backward into a detached leaf, its gradient
     copied into a preallocated fp32 buffer. The returned loss's backward hands that
@@ -226,6 +236,7 @@ def chunked_loss(
     chunk_len = seq_len // num_chunks
     h_chunks = [c.detach().requires_grad_(True) for c in torch.split(hidden, chunk_len)]
     l_chunks = torch.split(labels, chunk_len)
+    w_chunks = torch.split(weights, chunk_len) if weights is not None else [None] * num_chunks
     grad_buffer = torch.zeros_like(hidden, dtype=torch.float32)
     total = hidden.new_zeros((), dtype=torch.float32)
 
@@ -237,16 +248,16 @@ def chunked_loss(
         lm_head.unshard()
 
     # the backward carries TP collectives outside any typechecked region
-    for i, (h, lab) in enumerate(zip(h_chunks, l_chunks)):
+    for i, (h, lab, w) in enumerate(zip(h_chunks, l_chunks, w_chunks)):
         if sharded and i == num_chunks - 1:
             lm_head.set_requires_gradient_sync(sync_grads, recurse=False)
         if spmd_mesh_size("tp") > 1:
             vp_ce = (_compiled_vocab_parallel_cross_entropy_sum if compile_loss
                      else vocab_parallel_cross_entropy_sum)
-            chunk_loss = vp_ce(lm_head(h), lab, global_vocab_size)
+            chunk_loss = vp_ce(lm_head(h), lab, global_vocab_size, w)
         else:
             ce = _compiled_cross_entropy_sum if compile_loss else cross_entropy_sum
-            chunk_loss = ce(lm_head(h), lab)
+            chunk_loss = ce(lm_head(h), lab, w)
         loss = chunk_loss / denom
         total = total + loss.detach()
         with spmd.no_typecheck():

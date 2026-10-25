@@ -7,6 +7,9 @@ def padding_batch(batch):
               for k, v in batch.items()}
     result["labels"].fill_(-100)
     result["num_valid_tokens"] = 0
+    if "loss_weights" in result:
+        result["loss_weights"].zero_()
+        result["num_examples"] = 0
     return result
 
 

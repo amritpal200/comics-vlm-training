@@ -15,7 +15,8 @@ from megatron.energon.edataclass import edataclass
 from megatron.energon.flavors.base_dataset import Sample
 
 from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, dataset_manifest, documents_for_window
-from data.comic_tasks import NoTask, TaskSelector, fixed_seed, messages_for
+from data.comic_formats import FORMATS, LEGACY_FORMATS
+from data.comic_tasks import NoTask, TaskSelector, fixed_seed, render_messages
 from data.cookers import EnergonSample
 from data.energon_dataloader import PackedBatchEncoder
 from train.logger import logger
@@ -77,16 +78,22 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if not data_args.comic_root:
             raise ValueError("Set data.comic_root")
         formats = data_args.comic_format_weights
-        if (set(formats) - {"normal", "list", "dictionary"}
+        if (set(formats) - set(FORMATS)
                 or any(not math.isfinite(v) or v < 0 for v in formats.values())
                 or not sum(formats.values()) > 0):
             raise ValueError("comic_format_weights needs positive total weight and known formats")
-        if data_args.comic_answer_format not in ("mixed", "normal", "list", "dictionary", "json", "wrapped"):
+        if data_args.comic_answer_format not in ("mixed", *FORMATS, *LEGACY_FORMATS):
             raise ValueError("Unknown comic_answer_format")
         if data_args.comic_metrics_interval < 1:
             raise ValueError("comic_metrics_interval must be positive")
         if data_args.comic_max_image_size < 1:
             raise ValueError("comic_max_image_size must be positive")
+        for name in ("comic_identity_pair_share", "comic_identity_positive_share",
+                     "comic_identity_crop_probability", "comic_extra_marked_probability",
+                     "comic_multi_detection_probability", "comic_paraphrase_probability",
+                     "comic_relation_pairs_probability"):
+            if not 0 <= getattr(data_args, name) <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
 
     def _resources(self):
         if self._pid != os.getpid():
@@ -102,6 +109,13 @@ class ComicBatchEncoder(PackedBatchEncoder):
                                     self.data_args.comic_quadruple_page_probability),
                 family_weights=self.data_args.comic_family_weights,
                 context_weights=self.data_args.comic_context_weights,
+                identity_pair_share=(self.data_args.comic_identity_pair_share
+                                     if self.data_args.comic_identity_balance else None),
+                identity_positive_share=self.data_args.comic_identity_positive_share,
+                multi_detection_probability=self.data_args.comic_multi_detection_probability,
+                paraphrases=self.data_args.comic_paraphrases,
+                paraphrase_probability=self.data_args.comic_paraphrase_probability,
+                relation_pairs_probability=self.data_args.comic_relation_pairs_probability,
             )
             self._pid = os.getpid()
             self.counts = Counter()
@@ -167,7 +181,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
             if list(image.size) != document["tasks"]["metadata"]["image_size"]:
                 raise ValueError(f"{sample.__key__}: image dimensions disagree with task coordinates")
         if count == 1:
-            images = [render_references(images[0], task.get("render", {}))]
+            task, extra_images = self.apply_variants(task, images[0], rng)
+            images = [render_references(images[0], task.get("render", {}))] + extra_images
         else:
             images = [render_page(im, task, i + 1) for i, im in enumerate(images)]
         keys = {field.name: getattr(sample, field.name) for field in fields(Sample)}
@@ -176,18 +191,37 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if answer_format == "mixed":
             weights = self.data_args.comic_format_weights
             answer_format = rng.choices(list(weights), weights=list(weights.values()))[0]
-        task["answer_format"] = answer_format
+        # "structured" falls back to "dictionary" when the answer has no shape-specific layout.
+        messages, task["answer_format"] = render_messages(task, len(images), answer_format, rng)
         task["page_fallback"] = fallback
         cooked = EnergonSample(
-            **keys, image=images[0] if count == 1 else None,
-            images=images if count > 1 else None,
-            messages=messages_for(task, count, answer_format),
+            **keys, image=images[0] if len(images) == 1 else None,
+            images=images if len(images) > 1 else None,
+            messages=messages,
         )
         self.record(f"selected_{count}_pages")
         self.record("family:" + task["family"])
         if fallback:
             self.record("multi_to_single_fallback")
         return cooked, task, [page.__key__ for page in selected]
+
+    def apply_variants(self, task, page, rng):
+        """Single-page load-time variants (data/comic_variants.py); seeded, so
+        validation manifests and exact resume see the same variant."""
+        from data.comic_variants import crop_query, mark_references
+
+        crop_draw, mark_draw = rng.random(), rng.random()
+        if crop_draw < self.data_args.comic_identity_crop_probability:
+            result = crop_query(task, page, rng)
+            if result is not None:
+                self.record("variant:crop_query")
+                return result[0], [result[1]]
+        if mark_draw < self.data_args.comic_extra_marked_probability:
+            marked = mark_references(task, self._catalog.data["reference_palette"]["colors"], rng)
+            if marked is not None:
+                self.record("variant:marked_at_load")
+                return marked, []
+        return task, []
 
     def build_train_datasets(self, **kwargs):
         if kwargs.get("shuffle_buffer_size") not in (None, 0, 1):
