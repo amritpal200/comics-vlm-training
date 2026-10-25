@@ -10,6 +10,9 @@ def padding_batch(batch):
     if "loss_weights" in result:
         result["loss_weights"].zero_()
         result["num_examples"] = 0
+    if "loss_weights_sqrt" in result:
+        result["loss_weights_sqrt"].zero_()
+        result["loss_norm_sqrt"] = 0.
     return result
 
 

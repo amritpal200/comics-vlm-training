@@ -64,7 +64,7 @@ def sampling_metrics(data, families):
             values[f"sampling/target/format/{name}"] = weight / total
     else:
         values[f"sampling/target/format/{data.comic_answer_format}"] = 1.
-    values["sampling/adaptive_enabled"] = 0
+    values["sampling/adaptive_enabled"] = int(bool(getattr(data, "comic_adaptive_family_weights", False)))
     return values
 
 

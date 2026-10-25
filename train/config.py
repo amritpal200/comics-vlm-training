@@ -263,8 +263,10 @@ class Training:
     "token": every supervised token weighs the same, so long answers (page
     structure, captions) dominate the gradient. "example": every example weighs
     the same (token weight 1/its answer length; normaliser = global example count),
-    so task probabilities set how much each task is trained. Comic configs use
-    "example".
+    so task probabilities set how much each task is trained. "sqrt": token weight
+    1/sqrt(answer length), normaliser = global sum of sqrt(answer length); an example
+    contributes sqrt(n), between the two. The 3-pass run with "example" lost box
+    recall/tightness on PopManga, so the next comic run uses "sqrt".
     """
 
     loss_chunks: int = 8
@@ -425,6 +427,18 @@ class Data:
     # Share of single-page character_identity / speaker_links / tail_links draws asked
     # as relations between numbered regions with an ID-pair answer (data/comic_variants.py).
     comic_relation_pairs_probability: float = 0.3
+    # Adaptive family weights from validation (data/comic_adaptive.py): after each
+    # validation from comic_adaptive_start_step, families improving least get a
+    # slightly higher sampling weight (<= +-max_step per update, within
+    # [1/max_ratio, max_ratio] of the configured weight). Needs fixed-manifest validation.
+    comic_adaptive_family_weights: bool = False
+    comic_adaptive_start_step: int = 100
+    comic_adaptive_rate: float = 0.5
+    comic_adaptive_max_step: float = 0.1
+    comic_adaptive_max_ratio: float = 1.5
+    comic_adaptive_exclude: list[str] = field(default_factory=list)
+    # Set by the trainer (output_dir/adaptive_family_weights.json); not configured.
+    comic_adaptive_weights_file: str = ""
     comic_metrics_interval: int = 10
     comic_max_image_size: int = 1024
     comic_log_every: int = 100

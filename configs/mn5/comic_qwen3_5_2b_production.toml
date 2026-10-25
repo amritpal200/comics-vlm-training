@@ -1,4 +1,4 @@
-# MN5 production: 3 passes over the final training split on 32 GPUs (data_passes).
+# MN5 production: 4 passes over the final training split on 32 GPUs (data_passes).
 # Launcher overrides paths and creates a unique output directory per Slurm job.
 [model]
 model_name = "Qwen/Qwen3.5-2B"
@@ -14,7 +14,7 @@ chat_template = "assets/chat_template_sft.jinja"
 random_init = false
 total_steps = 1000 # ignored as a stopping limit when data_passes > 0
 until_data_exhausted = false # tail of ranks dropping out hurt job 47903474; use data_passes
-data_passes = 3 # stop after 3 passes of training pages over all ranks (repeat=true, no tail); new tasks each pass
+data_passes = 4 # stop after 4 passes of training pages over all ranks (repeat=true, no tail); new tasks each pass
 save_steps = 500
 extra_save_steps = [100, 250] # kept permanently, outside latest-three retention
 checkpoint_keep_last = 3
@@ -35,7 +35,7 @@ reshard_after_forward = "always"
 selective_ac_freq = 1
 compile = false
 precompile = false
-loss_normalization = "example" # every example weighs the same (train/config.py)
+loss_normalization = "sqrt" # example weight sqrt(answer tokens): "example" lost box recall in the 3-pass run (train/config.py)
 loss_chunks = 128 # smaller logits chunks; GPUs were at the memory limit
 tpi_multiplier = 1.0
 adamw_impl = "foreach_sr"
@@ -72,6 +72,14 @@ comic_multi_detection_probability = 0.3
 comic_paraphrases = "assets/comic_question_paraphrases.json"
 comic_paraphrase_probability = 0.5
 comic_relation_pairs_probability = 0.3
+# Small validation-driven reweighting of task families (data/comic_adaptive.py).
+# Optional: switch per run with --data.comic-adaptive-family-weights /
+# --data.no-comic-adaptive-family-weights (or edit this line).
+comic_adaptive_family_weights = true
+comic_adaptive_start_step = 100
+comic_adaptive_rate = 0.5
+comic_adaptive_max_step = 0.1 # at most +-10% per validation
+comic_adaptive_max_ratio = 1.5 # within x0.67-x1.5 of the configured weight
 comic_answer_format = "mixed"
 comic_metrics_interval = 10
 comic_max_image_size = 960
@@ -102,6 +110,16 @@ structured = 1.0
 panel_masked_caption = 0.2
 sequence_panel_masked_caption = 0.2
 sequence_masked_caption = 0.2
+# With sqrt loss: structures/detection get ~45% of the signal (box recall/tightness
+# and tails lagged MAGI-v3), while these boosts keep short-answer tasks near their
+# 3-pass shares (counting, links, identity improved under per-example loss).
+detection = 2.0
+counting = 2.5
+tail_links = 2.0
+speaker_links = 2.0
+character_identity = 1.3
+identity_retrieval = 1.3
+sequence_structure = 0.7
 
 [wandb]
 project_name = "comic-vlm-production"

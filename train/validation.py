@@ -104,8 +104,8 @@ def validate(trainer):
             samples = batch.pop("num_samples")
             batch.pop("num_tokens")
             # Validation reports per-token loss within each family; drop training-only weights.
-            batch.pop("loss_weights", None)
-            batch.pop("num_examples", None)
+            for key in ("loss_weights", "num_examples", "loss_weights_sqrt", "loss_norm_sqrt"):
+                batch.pop(key, None)
             batch = {k: v.to(trainer.device) if isinstance(v, torch.Tensor) else v
                      for k, v in batch.items()}
             if "pixel_values" in batch:

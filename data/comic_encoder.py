@@ -70,7 +70,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
         super().__init__(*args, **kwargs)
         self.data_args, self.split = data_args, split
         self._pid = None
-        self._catalog = self._selector = None
+        self._catalog = self._selector = self._adaptive = None
+        self.last_weights_version = None
         self._shards = None
         self.counts = Counter()
         if data_args.pretrain:
@@ -117,13 +118,17 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 paraphrase_probability=self.data_args.comic_paraphrase_probability,
                 relation_pairs_probability=self.data_args.comic_relation_pairs_probability,
             )
+            self._adaptive = None
+            if self.data_args.comic_adaptive_family_weights and self.data_args.comic_adaptive_weights_file:
+                from data.comic_adaptive import AdaptiveWeights
+                self._adaptive = AdaptiveWeights(self.data_args.comic_adaptive_weights_file)
             self._pid = os.getpid()
             self.counts = Counter()
 
     def __getstate__(self):
         # Worker-local catalogs are reloaded after process creation.
         state = self.__dict__.copy()
-        for name in ("_pid", "_catalog", "_selector", "_shards"):
+        for name in ("_pid", "_catalog", "_selector", "_shards", "_adaptive"):
             state[name] = None
         return state
 
@@ -237,9 +242,15 @@ class ComicBatchEncoder(PackedBatchEncoder):
         from data.comic_rolling import ComicRollingDataset
         return ComicRollingDataset(dataset, self, worker_config=worker_config)
 
-    def encode_window(self, pages, seed, *, fixed_task=None, fixed_format=None):
-        """Pure window -> example; the rolling wrapper persists seed and input keys."""
+    def encode_window(self, pages, seed, *, fixed_task=None, fixed_format=None, weights_version=None):
+        """Pure window -> example; the rolling wrapper persists seed, input keys and the
+        adaptive weight version (``self.last_weights_version``) for exact restore."""
         self._resources()
+        self.last_weights_version = None
+        if self._adaptive is not None and fixed_task is None:
+            version = self._adaptive.latest() if weights_version is None else weights_version
+            self._selector.set_multipliers(self._adaptive.get(version))
+            self.last_weights_version = version
         consumed = 1
         try:
             cooked, task, keys = self.make_sample(pages, seed=seed,

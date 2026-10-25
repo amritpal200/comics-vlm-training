@@ -48,6 +48,7 @@ class ComicRollingDataset(BaseWrapperDataset):
                 seed = fixed_seed(self.encoder.data_args.val_seed, candidates[0].__key__, self.encoder.split)
             self._index += 1
             result, consumed, reason = self.encoder.encode_window(candidates, seed)
+            version = self.encoder.last_weights_version
             del self._buffer[:consumed]
             if result is None:
                 self._pending_skips[reason] = self._pending_skips.get(reason, 0) + 1
@@ -55,18 +56,18 @@ class ComicRollingDataset(BaseWrapperDataset):
             skips = tuple(sorted(self._pending_skips.items()))
             self._pending_skips = {}
             result.comic["skips"] = dict(skips)
-            yield set_sample_restore_key(result, seed, skips, *keys, src=self)
+            yield set_sample_restore_key(result, seed, skips, version, *keys, src=self)
 
     def restore_sample(self, restore_key):
-        kind, seed, skips, *keys = restore_key
+        kind, seed, skips, version, *keys = restore_key
         if kind != type(self).__name__:
             raise ValueError("Wrong comic rolling restore key")
         pages = [self.dataset.restore_sample(key) for key in keys]
-        result, _, _ = self.encoder.encode_window(pages, seed)
+        result, _, _ = self.encoder.encode_window(pages, seed, weights_version=version)
         if result is None:
             raise ValueError("Previously accepted comic example could not be restored")
         result.comic["skips"] = dict(skips)
-        return set_sample_restore_key(result, seed, skips, *keys, src=self)
+        return set_sample_restore_key(result, seed, skips, version, *keys, src=self)
 
     def config(self):
         return {"type": type(self).__name__, "lookahead": 4,

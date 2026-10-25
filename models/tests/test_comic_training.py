@@ -750,6 +750,70 @@ class ComicsTests(unittest.TestCase):
                         if getattr(active, "_iterator", None) is not None:
                             active._iterator._shutdown_workers()
 
+    def test_real_energon_resume_with_adaptive_weights(self):
+        """Restored samples replay the weight version recorded in their restore keys."""
+        from megatron.energon import BaseWebdatasetFactory, WorkerConfig, get_train_dataset, get_savable_loader
+        from data.task_encoder_factory import build_task_encoder
+        from data.comic_adaptive import empty_history, save_history
+        from megatron.energon.errors import reraise_exception
+
+        BaseWebdatasetFactory.prepare_dataset(
+            self.root, [n for v in self.splits.values() for n in v],
+            split_parts_ratio=[("train", 1.)], shuffle_seed=None, workers=1)
+        (self.root / ".nv-meta/split.yaml").write_text(
+            yaml.safe_dump({"split_parts": self.splits, "exclude": []}))
+        (self.root / ".nv-meta/dataset.yaml").write_text(yaml.safe_dump({
+            "__module__": "megatron.energon", "__class__": "CrudeWebdataset",
+            "subflavors": {"type_dataset": "comics"}}))
+        weights = self.root / "adaptive.json"
+        history = empty_history()
+        families = sorted({f for d in self.docs for fams in d["tasks"]["context_index"].values() for f in fams})
+        # Version 1 strongly favours one family, so a wrong version changes the batches.
+        history["versions"].append({"version": 1, "step": 100, "multipliers": {families[0]: 50.0}})
+        save_history(weights, history)
+        data = Data(comic_paraphrase_probability=0., comic_catalog=str(self.catalog_path), comic_root=str(self.root),
+                    seq_len=8192, comic_single_page_probability=1., comic_double_page_probability=0.,
+                    comic_triple_page_probability=0., comic_log_every=0,
+                    comic_adaptive_family_weights=True, comic_adaptive_weights_file=str(weights))
+
+        def loader():
+            encoder, _ = build_task_encoder(data, FakeProcessor(), image_token_id=10,
+                                            video_token_id=-1, spatial_merge_size=2)
+            worker = WorkerConfig(rank=0, world_size=1, num_workers=0, seed_offset=42,
+                                  global_error_handler=reraise_exception)
+            dataset = get_train_dataset(
+                str(self.root), batch_size=1, repeat=True, shuffle_buffer_size=0,
+                max_samples_per_sequence=3, packing_buffer_size=3, task_encoder=encoder, worker_config=worker)
+            return get_savable_loader(dataset), encoder
+
+        first, encoder = loader()
+        iterator = iter(first)
+        next(iterator)
+        self.assertEqual(encoder.last_weights_version, 1)
+        state = first.save_state_rank()
+        expected = [next(iterator) for _ in range(3)]
+        second, _ = loader()
+        second.restore_state_rank(state)
+        restored = iter(second)
+        for wanted in expected:
+            got = next(restored)
+            for k in got:
+                if isinstance(got[k], torch.Tensor):
+                    self.assertTrue(torch.equal(wanted[k], got[k]), k)
+                else:
+                    self.assertEqual(wanted[k], got[k])
+        # Replay uses the recorded version, not the newest one.
+        pages = [self.page(i) for i in range(1)]
+        sample, _, _ = encoder.encode_window(pages, 7, weights_version=1)
+        history["versions"].append({"version": 2, "step": 200, "multipliers": {families[0]: 0.02}})
+        save_history(weights, history)
+        encoder._adaptive._checked = 0.0
+        replay, _, _ = encoder.encode_window(pages, 7, weights_version=1)
+        self.assertEqual(encoder.last_weights_version, 1)
+        self.assertTrue(torch.equal(sample.input_ids, replay.input_ids))
+        newest, _, _ = encoder.encode_window(pages, 7)
+        self.assertEqual(encoder.last_weights_version, 2)
+
     def test_resume_contract_rejects_sampling_changes(self):
         from data.comic_contract import contract, validate_contract
         from train.config import Training

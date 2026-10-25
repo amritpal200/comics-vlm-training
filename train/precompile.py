@@ -120,6 +120,8 @@ def synthetic_batch_text(
         "num_valid_tokens": int((labels != -100).sum()),
         "loss_weights": (labels != -100).float() / max(int((labels != -100).sum()), 1),
         "num_examples": 1,
+        "loss_weights_sqrt": (labels != -100).float() / max(int((labels != -100).sum()), 1) ** .5,
+        "loss_norm_sqrt": max(int((labels != -100).sum()), 1) ** .5,
     }
 
     for k, v in batch.items():
@@ -179,6 +181,8 @@ def synthetic_batch(
         "num_valid_tokens": int((labels != -100).sum()),
         "loss_weights": (labels != -100).float() / max(int((labels != -100).sum()), 1),
         "num_examples": 1,
+        "loss_weights_sqrt": (labels != -100).float() / max(int((labels != -100).sum()), 1) ** .5,
+        "loss_norm_sqrt": max(int((labels != -100).sum()), 1) ** .5,
     }
     if images:
         h, w = _near_square(patches_per_image, spatial_merge_unit)

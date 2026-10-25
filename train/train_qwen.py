@@ -253,6 +253,17 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             **worker_options,
         )
 
+        self.adaptive_path = None
+        if self.data_args.comic_adaptive_family_weights:
+            if not (self.data_args.comic_catalog and self.data_args.comic_val_manifest and self.data_args.val_every > 0):
+                raise ValueError("Adaptive family weights need comic data and fixed-manifest validation")
+            from data.comic_adaptive import empty_history, save_history
+            self.adaptive_path = Path(self.training_args.output_dir) / "adaptive_family_weights.json"
+            # Workers read this file; it is excluded from the resume contract.
+            self.data_args.comic_adaptive_weights_file = str(self.adaptive_path)
+            if self.rank() == 0 and not self.adaptive_path.exists():
+                save_history(self.adaptive_path, empty_history())
+            torch.distributed.barrier()
         task_encoder, extra_ds_kwargs = build_task_encoder(
             self.data_args,
             self.processor,
@@ -520,6 +531,10 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             temporary = metric_path.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(self.comic_metrics.state_dict(), sort_keys=True))
             temporary.replace(metric_path)
+        if self.adaptive_path is not None and self.rank() == 0:
+            import shutil
+            destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
+            shutil.copy2(self.adaptive_path, destination / "adaptive_family_weights.json")
         if self.comic_contract is not None and self.rank() == 0:
             destination = Path(self.training_args.output_dir) / f"checkpoint-step-{self.global_step}"
             temporary = destination / "comic_contract.json.tmp"
@@ -554,6 +569,16 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             from data.comic_contract import validate_contract
             validate_contract(Path(ckpt_dir) / f"checkpoint-step-{step_num}/comic_contract.json",
                               self.comic_contract)
+
+        if self.adaptive_path is not None:
+            # Versions referenced by restored samples must exist before workers start.
+            saved = Path(ckpt_dir) / f"checkpoint-step-{step_num}" / "adaptive_family_weights.json"
+            if self.rank() == 0:
+                if not saved.exists():
+                    raise FileNotFoundError(f"Adaptive weights missing from checkpoint: {saved}")
+                import shutil
+                shutil.copy2(saved, self.adaptive_path)
+            torch.distributed.barrier()
 
         # init AdamW state by calling step() with zero grads
         _init_optim_state(self.optimizer)
@@ -615,6 +640,26 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         if self.dp_mesh is not None:
             torch.distributed.all_reduce(pages, group=self.dp_mesh.get_group())
         self.data_progress = min(1.0, pages.item() / self.total_train_pages)
+
+    def update_family_weights(self, metrics):
+        """Rank 0 appends an adaptive weight version; workers pick it up for new samples."""
+        if self.adaptive_path is None:
+            return
+        from data.comic_adaptive import update, save_history
+        args = self.data_args
+        result = [None]
+        if self.rank() == 0:
+            history = json.loads(self.adaptive_path.read_text())
+            if history["reference"] is None or self.global_step >= args.comic_adaptive_start_step:
+                result[0] = update(history, metrics, self.global_step, rate=args.comic_adaptive_rate,
+                                   max_step=args.comic_adaptive_max_step, max_ratio=args.comic_adaptive_max_ratio,
+                                   exclude=args.comic_adaptive_exclude)
+                save_history(self.adaptive_path, history)
+                logger.info(f"adaptive family weights v{history['versions'][-1]['version']}: "
+                            + ", ".join(f"{k}={v:.3f}" for k, v in sorted(result[0].items())))
+                wandb.log({f"sampling/adaptive_multiplier/{k}": v for k, v in result[0].items()},
+                          step=self.global_step, commit=False)
+        torch.distributed.barrier()
 
     def may_save(self):
         return (self.global_step % self.training_args.save_steps == 0
@@ -1082,6 +1127,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                         self._flush_log()
                         self._validation_metrics = validate(self)
                         self._last_validation_step = self.global_step
+                        self.update_family_weights(self._validation_metrics)
                         # Validation must not inflate the next training throughput interval.
                         self.time_last_log = time.perf_counter()
                     if (self.may_save() or (self.training_args.save_best_checkpoint

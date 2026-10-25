@@ -274,18 +274,27 @@ class PackedBatchEncoder(TaskEncoder):
         # Per-example loss normalization (training.loss_normalization="example"):
         # each supervised token weighs 1/(its example's supervised tokens), so every
         # example contributes equally regardless of answer length.
-        weights = []
+        # "sqrt" weighs tokens 1/sqrt(n): an example contributes sqrt(n), a middle
+        # ground that keeps more signal on long answers (box lists, structures).
+        weights, sqrt_weights, sqrt_total = [], [], 0.
         for row in rows:
             for s in row:
                 supervised = s.labels != -100
-                weights.append(supervised.float() / max(int(supervised.sum()), 1))
-            weights.append(torch.zeros(self.row_length - sum(s.length for s in row)))
+                n = int(supervised.sum())
+                weights.append(supervised.float() / max(n, 1))
+                sqrt_weights.append(supervised.float() / max(n, 1) ** .5)
+                sqrt_total += n ** .5
+            pad = torch.zeros(self.row_length - sum(s.length for s in row))
+            weights.append(pad)
+            sqrt_weights.append(pad)
         batch = {
             "input": torch.cat(input_ids),
             "labels": labels,
             "positions": torch.cat(positions),
             "mrope_positions": torch.cat(mrope),
             "loss_weights": torch.cat(weights),
+            "loss_weights_sqrt": torch.cat(sqrt_weights),
+            "loss_norm_sqrt": sqrt_total,
             "num_valid_tokens": int((labels != -100).sum()),
             "num_examples": sum(int((s.labels != -100).any()) for s in samples),
             "num_tokens": sum(s.length for s in samples),

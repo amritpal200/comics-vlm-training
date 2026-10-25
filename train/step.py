@@ -29,6 +29,7 @@ def forward_backward(
     """Run every micro-batch of a step; return (accumulated_loss, local_count, denom).
 
     ``loss_normalization="token"`` weighs every supervised token equally (below).
+    ``"sqrt"`` weighs tokens 1/sqrt(n_e), normalised by the global sum of sqrt(n_e).
     ``"example"`` weighs every example equally: each token carries the batch's
     ``loss_weights`` (1 / its example's supervised tokens) and the normaliser is the
     global number of supervised examples. ``local_count`` is this rank's tokens or
@@ -60,18 +61,25 @@ def forward_backward(
     root post-backward callback calls it anyway. Fixed in 2.15.0.dev20260918, which
     runs this path unpatched at 1 and 2 ranks.
     """
-    if loss_normalization not in ("token", "example"):
-        raise ValueError(f"loss_normalization must be 'token' or 'example', got {loss_normalization!r}")
+    if loss_normalization not in ("token", "example", "sqrt"):
+        raise ValueError(f"loss_normalization must be 'token', 'example' or 'sqrt', got {loss_normalization!r}")
     weights = [b.pop("loss_weights", None) for b in batches]
     examples = [b.pop("num_examples", None) for b in batches]
+    sqrt_weights = [b.pop("loss_weights_sqrt", None) for b in batches]
+    sqrt_norms = [b.pop("loss_norm_sqrt", None) for b in batches]
     local_tokens = sum(b.pop("num_valid_tokens") for b in batches)
     if loss_normalization == "example":
         if any(w is None for w in weights) or any(e is None for e in examples):
             raise ValueError("Per-example loss needs loss_weights/num_examples from the packed batch")
         local_count = sum(examples)
+    elif loss_normalization == "sqrt":
+        if any(w is None for w in sqrt_weights) or any(n is None for n in sqrt_norms):
+            raise ValueError("sqrt loss needs loss_weights_sqrt/loss_norm_sqrt from the packed batch")
+        weights, local_count = sqrt_weights, float(sum(sqrt_norms))
     else:
         weights, local_count = [None] * len(batches), local_tokens
-    global_count = torch.tensor(local_count, dtype=torch.int64, device="cuda")
+    global_count = torch.tensor(local_count, dtype=torch.float64 if loss_normalization == "sqrt" else torch.int64,
+                                device="cuda")
     if dp_group is not None and dp_group.size() > 1:
         torch.distributed.all_reduce(global_count, group=dp_group.get_group())
     # an all-masked step would divide by zero; its gradient is zero anyway

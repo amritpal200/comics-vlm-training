@@ -60,6 +60,7 @@ class TaskSelector:
                         "sequence_masked_caption": .2, **(family_weights or {})}
         if any(not math.isfinite(float(v)) or v < 0 for v in self.weights.values()):
             raise ValueError("Family weights must be finite and nonnegative.")
+        self.base_weights = dict(self.weights)
         configured = weights_for(self.sizer.config, context_weights or None)
         self.context_weights = {cap: w for cap, w in configured.items() if cap <= seq_len and w > 0}
         if not self.context_weights:
@@ -167,6 +168,11 @@ class TaskSelector:
                     estimated_context_tokens=length,
                     recipe_index=recipe, question_index=question)
         return task, 1, requested != 1
+
+    def set_multipliers(self, multipliers):
+        """Adaptive family weights: configured weight x multiplier (unlisted: 1)."""
+        families = set(self.base_weights) | set(multipliers)
+        self.weights = {f: self.base_weights.get(f, 1.0) * multipliers.get(f, 1.0) for f in families}
 
     def _region_relations(self, resolver, family, rng):
         """ID-pair version of a relation family from this page's page_structure answer."""

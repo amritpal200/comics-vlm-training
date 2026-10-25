@@ -482,3 +482,23 @@ No account or project path is guessed. The script defaults to one node/four GPUs
 it supports `sbatch --nodes N` but scaling is not validated by the local CPU tests.
 Main-run steps, context length, split quality and sampling weights should be
 chosen after inspection, memory measurement and local/MN5 debug runs.
+
+## Adaptive family weights and sqrt loss (next run)
+
+- `training.loss_normalization = "sqrt"`: token weight 1/sqrt(answer tokens),
+  normalised by the global sum of sqrt(answer tokens). Between "token" (long box
+  lists dominate) and "example" (box lists starved; lower detection recall in the
+  3-pass run). Packed batches carry both weight sets.
+- `data.comic_adaptive_family_weights` (optional; on in the production TOML, switch
+  per run with `--data.comic-adaptive-family-weights` /
+  `--data.no-comic-adaptive-family-weights`): after each validation from
+  `comic_adaptive_start_step`, rank 0 appends a version to
+  `<output_dir>/adaptive_family_weights.json`. Families whose validation loss fell
+  least relative to the first validation get a slightly higher sampling weight:
+  multiplier x clip((progress / geometric mean)^rate, 1 - max_step, 1 + max_step),
+  bounded to [1/max_ratio, max_ratio]. Masked-caption and load-time variant families
+  are excluded. Workers reread the file at most every 10 s; each sample's restore key
+  records its weight version, and the file is saved in every checkpoint and restored
+  on resume, so buffered samples replay exactly. New samples generated within ~10 s
+  of an update may use the previous version, so a resumed stream is not bit-identical
+  to an uninterrupted one around updates. W&B: `sampling/adaptive_multiplier/*`.

@@ -52,7 +52,7 @@ class CheckpointPolicyTests(unittest.TestCase):
             (checkpoint / 'comic_metrics_rank1.json').write_text(json.dumps({
                 'total': {'tokens': 123, 'assistant_tokens': 45}, 'window': {}}))
             trainer = SimpleNamespace(
-                training_args=SimpleNamespace(output_dir=tmp), comic_contract=None,
+                training_args=SimpleNamespace(output_dir=tmp), comic_contract=None, adaptive_path=None,
                 optimizer=object(), scheduler=object(), model=object(),
                 tokens_seen=torch.tensor(0), tokens_seen_assistant=torch.tensor(0),
                 comic_metrics=ComicMetrics(), data_rank=1, rank=lambda: 1,
