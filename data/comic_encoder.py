@@ -14,9 +14,10 @@ from megatron.energon import Cooker, SkipSample, basic_sample_keys, stateless
 from megatron.energon.edataclass import edataclass
 from megatron.energon.flavors.base_dataset import Sample
 
+from data.comic_sampling import density_bucket
 from data.comic_stream import IMAGE_EXTENSIONS, consecutive_pages, dataset_manifest, documents_for_window
 from data.comic_formats import FORMATS, LEGACY_FORMATS
-from data.comic_tasks import NoTask, TaskSelector, fixed_seed, render_messages
+from data.comic_tasks import NoTask, TaskSelector, fixed_seed, render_conversation, render_messages
 from data.cookers import EnergonSample
 from data.energon_dataloader import PackedBatchEncoder
 from train.logger import logger
@@ -89,6 +90,16 @@ class ComicBatchEncoder(PackedBatchEncoder):
             raise ValueError("comic_metrics_interval must be positive")
         if data_args.comic_max_image_size < 1:
             raise ValueError("comic_max_image_size must be positive")
+        turns = data_args.comic_turns_weights
+        if (not turns or any(k < 1 for k in turns) or any(not math.isfinite(v) or v < 0 for v in turns.values())
+                or not sum(turns.values()) > 0):
+            raise ValueError("comic_turns_weights needs positive turn counts and weights")
+        if data_args.comic_group_weights_file and not data_args.comic_hierarchical_sampling:
+            raise ValueError("comic_group_weights_file needs comic_hierarchical_sampling")
+        for name in ("comic_chain_probability", "comic_count_with_boxes_probability",
+                     "comic_graph_relations_probability"):
+            if not 0 <= getattr(data_args, name) <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
         for name in ("comic_identity_pair_share", "comic_identity_positive_share",
                      "comic_identity_crop_probability", "comic_extra_marked_probability",
                      "comic_multi_detection_probability", "comic_paraphrase_probability",
@@ -99,6 +110,7 @@ class ComicBatchEncoder(PackedBatchEncoder):
     def _resources(self):
         if self._pid != os.getpid():
             from comic_maestro.instructions.compact import TaskCatalog
+            from data.comic_sampling import GroupCorrection
 
             self._catalog = TaskCatalog.load(self.data_args.comic_catalog)
             self._shards = set(dataset_manifest(self.data_args.comic_root)["splits"][self.split])
@@ -117,9 +129,18 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 paraphrases=self.data_args.comic_paraphrases,
                 paraphrase_probability=self.data_args.comic_paraphrase_probability,
                 relation_pairs_probability=self.data_args.comic_relation_pairs_probability,
+                drawn_references=self.data_args.comic_drawn_references,
+                hierarchical=self.data_args.comic_hierarchical_sampling,
+                group_correction=(GroupCorrection(self.data_args.comic_group_weights_file)
+                                  if self.data_args.comic_hierarchical_sampling else None),
+                density_multiplier=self.data_args.comic_density_multiplier,
+                count_with_boxes_probability=self.data_args.comic_count_with_boxes_probability,
+                graph_relations_probability=self.data_args.comic_graph_relations_probability,
             )
             self._adaptive = None
-            if self.data_args.comic_adaptive_family_weights and self.data_args.comic_adaptive_weights_file:
+            # One versioned state file carries adaptive multipliers and the sampling phase.
+            if ((self.data_args.comic_adaptive_family_weights or self.data_args.comic_hierarchical_sampling)
+                    and self.data_args.comic_adaptive_weights_file):
                 from data.comic_adaptive import AdaptiveWeights
                 self._adaptive = AdaptiveWeights(self.data_args.comic_adaptive_weights_file)
             self._pid = os.getpid()
@@ -175,21 +196,31 @@ class ComicBatchEncoder(PackedBatchEncoder):
         documents = documents_for_window(pages)
         self.record("anchors")
         self.record(f"available_{len(pages)}_pages")
+        turns = 1
+        turn_weights = self.data_args.comic_turns_weights
+        if fixed_task is None and self.split == "train" and turn_weights != {1: 1.0}:
+            options = sorted(turn_weights)
+            turns = rng.choices(options, weights=[turn_weights[k] for k in options])[0]
         if fixed_task is None:
-            task, count, fallback = self._selector.select(documents, rng)
+            task, count, fallback = self._selector.select(documents, rng, allow_drawn=turns == 1)
         else:
             from copy import deepcopy
             task, count, fallback = deepcopy(fixed_task), len(pages), False
+        tasks = [task]
+        if turns > 1:
+            tasks = self.extra_turns(documents[:count], task, count, turns, rng)
+            task = tasks[0]
         selected = pages[:count]
         images = [page.image.convert("RGB") for page in selected]
         for image, document in zip(images, documents):
             if list(image.size) != document["tasks"]["metadata"]["image_size"]:
                 raise ValueError(f"{sample.__key__}: image dimensions disagree with task coordinates")
-        if count == 1:
+        if count == 1 and turns == 1:
             task, extra_images = self.apply_variants(task, images[0], rng)
             images = [render_references(images[0], task.get("render", {}))] + extra_images
-        else:
+        elif count > 1:
             images = [render_page(im, task, i + 1) for i, im in enumerate(images)]
+        # else: several turns share the unmodified page (no drawing, masks or crops)
         keys = {field.name: getattr(sample, field.name) for field in fields(Sample)}
         keys["__sources__"] = tuple(src for page in selected for src in page.__sources__)
         answer_format = fixed_format or self.data_args.comic_answer_format
@@ -197,7 +228,22 @@ class ComicBatchEncoder(PackedBatchEncoder):
             weights = self.data_args.comic_format_weights
             answer_format = rng.choices(list(weights), weights=list(weights.values()))[0]
         # "structured" falls back to "dictionary" when the answer has no shape-specific layout.
-        messages, task["answer_format"] = render_messages(task, len(images), answer_format, rng)
+        if len(tasks) == 1:
+            tasks = [task]  # load-time variants may have replaced the selected task
+            messages, task["answer_format"] = render_messages(task, len(images), answer_format, rng)
+        else:
+            formats = [answer_format]
+            for _ in tasks[1:]:
+                chosen = fixed_format or self.data_args.comic_answer_format
+                if chosen == "mixed":
+                    weights = self.data_args.comic_format_weights
+                    chosen = rng.choices(list(weights), weights=list(weights.values()))[0]
+                formats.append(chosen)
+            messages, used = render_conversation(tasks, len(images), formats, rng)
+            for item, actual in zip(tasks, used):
+                item["answer_format"] = actual
+        task["turn_summary"] = [(t["family"], t["answer_format"], t.get("skill_group"), bool(t.get("chain")))
+                                for t in tasks]
         task["page_fallback"] = fallback
         cooked = EnergonSample(
             **keys, image=images[0] if len(images) == 1 else None,
@@ -209,6 +255,51 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if fallback:
             self.record("multi_to_single_fallback")
         return cooked, task, [page.__key__ for page in selected]
+
+    def extra_turns(self, documents, first, count, turns, rng):
+        """Tasks 2..turns on the same pages: same sampling, no image-modifying task, no
+        topic shared with an earlier turn (data/comic_sampling.py), within the token
+        budget. A grounded chain (detect -> count -> links) replaces the first turn with
+        probability comic_chain_probability. Fewer turns are returned if nothing fits."""
+        from data.comic_sampling import conflicts, modifies_image, task_topics
+
+        selector = self._selector
+        tasks = [first]
+        if (count == 1 and self.data_args.comic_chain_probability > 0
+                and rng.random() < self.data_args.comic_chain_probability):
+            chained = selector.chain(documents[0], rng)
+            if chained:
+                for item in chained:
+                    for key in ("requested_pages", "context_bucket", "requested_context"):
+                        item.setdefault(key, first.get(key))
+                    item.setdefault("estimated_context_tokens", selector.sizer.length(item))
+                tasks = chained[:turns]
+                self.record("chain_samples")
+        config = selector.sizer.config
+        fixed = count * config["image_tokens_per_page"] + config["chat_tokens"]
+
+        def cost(task):  # text of one turn, including its chat markup
+            return selector.sizer.length(task) - fixed + 32
+        spent = fixed + sum(cost(t) for t in tasks)
+        budget = int(self.row_length * 0.9)
+        used = set().union(*(task_topics(t) for t in tasks))
+        attempts = 0
+        while len(tasks) < turns and attempts < 4 * turns:
+            attempts += 1
+            try:
+                task, used_pages, _ = selector.select(documents, rng, requested_pages=count, allow_drawn=False)
+            except NoTask:
+                break
+            if used_pages != count or modifies_image(task) or conflicts(task, used):
+                continue
+            extra = cost(task)
+            if spent + extra > budget:
+                break
+            tasks.append(task)
+            used |= task_topics(task)
+            spent += extra
+        self.record(f"turns_{len(tasks)}_of_{turns}")
+        return tasks
 
     def apply_variants(self, task, page, rng):
         """Single-page load-time variants (data/comic_variants.py); seeded, so
@@ -249,7 +340,9 @@ class ComicBatchEncoder(PackedBatchEncoder):
         self.last_weights_version = None
         if self._adaptive is not None and fixed_task is None:
             version = self._adaptive.latest() if weights_version is None else weights_version
-            self._selector.set_multipliers(self._adaptive.get(version))
+            if self.data_args.comic_adaptive_family_weights:
+                self._selector.set_multipliers(self._adaptive.get(version))
+            self._selector.phase = self._adaptive.phase(version)
             self.last_weights_version = version
         consumed = 1
         try:
@@ -270,8 +363,13 @@ class ComicBatchEncoder(PackedBatchEncoder):
         except SkipSample:
             return None, consumed, "encoding_rejected"
         vision = int((encoded.input_ids == self.image_token_id).sum())
+        summary = task.get("turn_summary") or [(task["family"], task["answer_format"], None, False)]
         encoded.comic = {
             "family": task["family"], "format": task["answer_format"],
+            "families": [t[0] for t in summary], "formats": [t[1] for t in summary],
+            "groups": [t[2] for t in summary if t[2]], "chain": int(any(t[3] for t in summary)),
+            "density": (density_bucket(pages[0].document) if self.data_args.comic_hierarchical_sampling
+                        else None),
             "pages": consumed, "requested_pages": task["requested_pages"],
             "context": task["context_bucket"], "requested_context": task["requested_context"],
             "page_fallback": int(task["page_fallback"]),

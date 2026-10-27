@@ -52,6 +52,15 @@ def cap_image_size(image, max_size: int = MAX_IMAGE_SIZE):
     return pad_to_aspect_ratio(image)
 
 
+def supervised_runs(mask):
+    """[(start, end)] of the contiguous nonzero runs of a 1-D 0/1 tensor."""
+    if mask.numel() == 0:
+        return []
+    padded = torch.cat([mask.new_zeros(1), mask, mask.new_zeros(1)])
+    edges = torch.nonzero(padded[1:] != padded[:-1]).flatten().tolist()
+    return list(zip(edges[0::2], edges[1::2]))
+
+
 @edataclass
 class PackedSample(Sample):
     """One document, already in the model's per-token layout (see `pack_selected_samples`)."""
@@ -276,14 +285,21 @@ class PackedBatchEncoder(TaskEncoder):
         # example contributes equally regardless of answer length.
         # "sqrt" weighs tokens 1/sqrt(n): an example contributes sqrt(n), a middle
         # ground that keeps more signal on long answers (box lists, structures).
-        weights, sqrt_weights, sqrt_total = [], [], 0.
+        # Each assistant turn (contiguous supervised run) is one example; a single-turn
+        # sample has exactly one run, so this equals per-sample weighting there.
+        weights, sqrt_weights, sqrt_total, turns = [], [], 0., 0
         for row in rows:
             for s in row:
-                supervised = s.labels != -100
-                n = int(supervised.sum())
-                weights.append(supervised.float() / max(n, 1))
-                sqrt_weights.append(supervised.float() / max(n, 1) ** .5)
-                sqrt_total += n ** .5
+                supervised = (s.labels != -100).float()
+                w, w_sqrt = torch.zeros_like(supervised), torch.zeros_like(supervised)
+                for start, end in supervised_runs(supervised):
+                    n = end - start
+                    w[start:end] = 1. / n
+                    w_sqrt[start:end] = 1. / n ** .5
+                    sqrt_total += n ** .5
+                    turns += 1
+                weights.append(w)
+                sqrt_weights.append(w_sqrt)
             pad = torch.zeros(self.row_length - sum(s.length for s in row))
             weights.append(pad)
             sqrt_weights.append(pad)
@@ -296,7 +312,7 @@ class PackedBatchEncoder(TaskEncoder):
             "loss_weights_sqrt": torch.cat(sqrt_weights),
             "loss_norm_sqrt": sqrt_total,
             "num_valid_tokens": int((labels != -100).sum()),
-            "num_examples": sum(int((s.labels != -100).any()) for s in samples),
+            "num_examples": turns,
             "num_tokens": sum(s.length for s in samples),
             "num_samples": len(samples),
         }

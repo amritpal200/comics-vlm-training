@@ -171,3 +171,141 @@ def region_relations(structure, family, rng):
     return {"family": kind, "instruction": rng.choice(_RELATION_INSTRUCTIONS[kind]) + _REGION_NOTE,
             "input": reference, "output": output, "reference_mode": "coordinates",
             "render": {"draw": False, "regions": []}, "variant": "region_relations"}
+
+
+# ---- Data v2: grounded counting and page-graph relations (docs/COMIC_DATA_V2.md) ----
+
+STRUCTURE_KEYS = {"panels": "panels", "characters": "characters", "texts": "texts", "tails": "tails"}
+_GROUNDED_SUFFIX = (
+    ' List the box of every counted region under "boxes", then give the number under "count".',
+    ' Answer with a JSON object: "boxes" holds the box of each counted region, "count" their number.',
+    ' First give all their boxes ("boxes"), then the total ("count"), in one JSON object.',
+)
+
+
+def _reading_key(box):
+    return (box[1], box[0], box[3], box[2])
+
+
+def grounded_count(task, structure, category, rng):
+    """counting_grounded: the count question answered as {"boxes": [...], "count": n}.
+    Only whole-page counts whose page-structure boxes match the stored count."""
+    key = STRUCTURE_KEYS.get(category)
+    if (task.get("family") != "counting" or key is None or task.get("input")
+            or not isinstance(task.get("output"), int) or isinstance(task.get("output"), bool)):
+        return None
+    boxes = sorted((item["bbox"] for item in structure.get(key) or [] if is_box(item.get("bbox"))),
+                   key=_reading_key)
+    if len(boxes) != task["output"]:
+        return None
+    variant = deepcopy(task)
+    variant.update(family="counting_grounded", variant="grounded_count",
+                   instruction=task["instruction"] + rng.choice(_GROUNDED_SUFFIX) + PAGE_COORDINATES,
+                   output={"boxes": boxes, "count": len(boxes)})
+    return variant
+
+
+GRAPH_FAMILIES = {"speaker_links": "graph_speaker", "tail_links": "graph_tail",
+                  "character_identity": "graph_groups"}
+_GRAPH_INSTRUCTIONS = {
+    "graph_speaker": (
+        'Find every text region and every character on this page and link each text to the character who '
+        'speaks it. Return a JSON object: "texts" and "characters" are lists of numbered nodes '
+        '{"id", "bbox"} (IDs start at 1, texts in reading order), and "speaker_links" lists '
+        '[text_id, character_id] pairs.',
+        'Build the speaker graph of this page: number the text regions (in reading order) and the characters '
+        'from 1, give each node its box, and link texts to their speakers. Use the keys "texts", "characters" '
+        '(nodes {"id", "bbox"}) and "speaker_links" ([text_id, character_id] pairs).',
+    ),
+    "graph_tail": (
+        'Find every text region and every speech-bubble tail on this page and link each text to its tail. '
+        'Return a JSON object: "texts" and "tails" are lists of numbered nodes {"id", "bbox"} (IDs start at 1, '
+        'texts in reading order), and "tail_links" lists [text_id, tail_id] pairs.',
+        'Build the tail graph of this page: number the text regions (in reading order) and the tails from 1, '
+        'give each node its box, and link texts to their tails. Use the keys "texts", "tails" (nodes '
+        '{"id", "bbox"}) and "tail_links" ([text_id, tail_id] pairs).',
+    ),
+    "graph_groups": (
+        'Find every character appearance on this page and group them by identity. Return a JSON object: '
+        '"characters" lists numbered nodes {"id", "bbox"} (IDs start at 1, in reading order), and "groups" '
+        'lists the ID groups of the same character (a character seen once is a group of one).',
+        'Number all character appearances on this page from 1 (reading order), give each its box under '
+        '"characters" as {"id", "bbox"}, and list under "groups" the IDs that show the same character.',
+    ),
+}
+
+
+def _panel_rank(structure):
+    """Panel index -> reading position; geometric order when reading order is missing."""
+    panels = structure.get("panels") or []
+    order = (structure.get("reading_order") or {}).get("panels")
+    if not order:
+        order = [p["index"] for p in sorted(panels, key=lambda p: _reading_key(p["bbox"]))]
+    return {index: rank for rank, index in enumerate(order)}, panels
+
+
+def _ordered_characters(structure):
+    """Characters in reading order: by the panel holding their center, then top-to-bottom."""
+    ranks, panels = _panel_rank(structure)
+
+    def panel_of(box):
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        for panel in panels:
+            b = panel["bbox"]
+            if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]:
+                return ranks.get(panel["index"], len(ranks))
+        return len(ranks)
+    characters = [c for c in structure.get("characters") or [] if is_box(c.get("bbox"))]
+    return sorted(characters, key=lambda c: (panel_of(c["bbox"]), *_reading_key(c["bbox"])))
+
+
+def _ordered_texts(structure):
+    texts = [t for t in structure.get("texts") or [] if is_box(t.get("bbox"))]
+    order = (structure.get("reading_order") or {}).get("texts")
+    if order and sorted(order) == sorted(t["index"] for t in texts):
+        position = {index: rank for rank, index in enumerate(order)}
+        return sorted(texts, key=lambda t: position[t["index"]])
+    return sorted(texts, key=lambda t: _reading_key(t["bbox"]))
+
+
+def _nodes(items):
+    ids = {item["index"]: i for i, item in enumerate(items, 1)}
+    return [{"id": ids[item["index"]], "bbox": item["bbox"]} for item in items], ids
+
+
+def graph_relations(structure, family, rng):
+    """Page graph for a relation family: numbered nodes + ID links, no boxes in the prompt.
+    None if the page lacks the needed regions or links point outside them."""
+    kind = GRAPH_FAMILIES.get(family)
+    if kind is None:
+        return None
+    characters = _ordered_characters(structure)
+    if kind == "graph_groups":
+        clustered = [c for c in characters if isinstance(c.get("identity_cluster"), int)
+                     and c["identity_cluster"] >= 0]
+        if len(clustered) < 2 or len(clustered) != len(characters):
+            return None
+        nodes, ids = _nodes(characters)
+        groups = {}
+        for c in characters:
+            groups.setdefault(c["identity_cluster"], []).append(ids[c["index"]])
+        output = {"characters": nodes, "groups": sorted(sorted(g) for g in groups.values())}
+    else:
+        texts = _ordered_texts(structure)
+        if kind == "graph_speaker":
+            targets, target_key, link_key = characters, "characters", "speaker_links"
+        else:
+            tails = [t for t in structure.get("tails") or [] if is_box(t.get("bbox"))]
+            targets, target_key, link_key = sorted(tails, key=lambda t: _reading_key(t["bbox"])), "tails", "tail_links"
+        links = (structure.get("text_links") or {}).get("characters" if kind == "graph_speaker" else "tails") or []
+        if not texts or not targets:
+            return None
+        text_nodes, text_ids = _nodes(texts)
+        target_nodes, target_ids = _nodes(targets)
+        if any(t not in text_ids or g not in target_ids for t, g in links):
+            return None
+        output = {"texts": text_nodes, target_key: target_nodes,
+                  link_key: sorted([text_ids[t], target_ids[g]] for t, g in links)}
+    return {"family": kind, "instruction": rng.choice(_GRAPH_INSTRUCTIONS[kind]) + PAGE_COORDINATES,
+            "input": {}, "output": output, "reference_mode": "coordinates",
+            "render": {"draw": False, "regions": []}, "variant": "graph_relations"}

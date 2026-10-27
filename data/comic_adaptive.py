@@ -1,4 +1,5 @@
 """Small, bounded task-family reweighting from validation, with exact resume.
+The same versioned file also carries the hierarchical sampling phase (set_phase).
 
 The trainer (rank 0) appends a version to a JSON history after a validation; data
 workers read the latest version for new samples and record the version id in each
@@ -59,8 +60,20 @@ def update(history, metrics, step, *, rate=0.5, max_step=0.1, max_ratio=1.5, exc
         change = min(1 + max_step, max(1 - max_step, (value / mean) ** rate))
         multipliers[family] = min(max_ratio, max(1 / max_ratio, previous.get(family, 1.0) * change))
     history["versions"].append({"version": history["versions"][-1]["version"] + 1, "step": step,
-                                "multipliers": multipliers})
+                                "multipliers": multipliers,
+                                "phase": history["versions"][-1].get("phase", "main")})
     return dict(multipliers)
+
+
+def set_phase(history, phase, step):
+    """Append a version that switches the hierarchical sampling phase (same multipliers).
+    Returns True when a version was added."""
+    last = history["versions"][-1]
+    if last.get("phase", "main") == phase:
+        return False
+    history["versions"].append({"version": last["version"] + 1, "step": step,
+                                "multipliers": dict(last["multipliers"]), "phase": phase})
+    return True
 
 
 class AdaptiveWeights:
@@ -69,6 +82,7 @@ class AdaptiveWeights:
     def __init__(self, path, interval=10.0):
         self.path, self.interval = Path(path), interval
         self.versions = {0: {}}
+        self.phases = {0: "main"}
         self._checked, self._mtime = 0.0, None
 
     def _reload(self):
@@ -79,6 +93,7 @@ class AdaptiveWeights:
         if mtime != self._mtime:
             data = json.loads(self.path.read_text())
             self.versions = {v["version"]: v["multipliers"] for v in data["versions"]}
+            self.phases = {v["version"]: v.get("phase", "main") for v in data["versions"]}
             self._mtime = mtime
 
     def latest(self):
@@ -94,3 +109,8 @@ class AdaptiveWeights:
         if version not in self.versions:
             raise ValueError(f"Adaptive weight version {version} missing from {self.path}")
         return self.versions[version]
+
+    def phase(self, version):
+        """Hierarchical sampling phase of a version ("main" before the late phase)."""
+        self.get(version)
+        return self.phases.get(version, "main")

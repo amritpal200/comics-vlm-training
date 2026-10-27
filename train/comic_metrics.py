@@ -14,7 +14,19 @@ class ComicMetrics:
             for key in ("vision_tokens", "text_tokens", "assistant_tokens", "tokens", "page_fallback"):
                 counts[key] += record[key]
             counts["context_fallback"] += record["context"] != record["requested_context"]
-            for axis in ("family", "format", "pages", "requested_pages", "context", "requested_context"):
+            # Multi-turn samples count every turn's family/format (single turn: one each).
+            families = record.get("families") or [record["family"]]
+            formats = record.get("formats") or [record["format"]]
+            counts["turns"] += len(families)
+            counts.update(f"family/{f}" for f in families)
+            counts.update(f"format/{f}" for f in formats)
+            counts.update(f"group/{g}" for g in record.get("groups") or [])
+            counts["chain_samples"] += record.get("chain", 0)
+            if record.get("density"):
+                counts[f"density/{record['density']}"] += 1
+                counts[f"density_localization/{record['density']}"] += sum(
+                    g == "localization" for g in record.get("groups") or [])
+            for axis in ("pages", "requested_pages", "context", "requested_context"):
                 counts[f"{axis}/{record[axis]}"] += 1
             counts.update({f"skips/{k}": v for k, v in record.get("skips", {}).items()})
         self.total.update(counts)
@@ -36,12 +48,23 @@ class ComicMetrics:
         metrics = {f"data/total/{k}": v for k, v in total.items()}
         metrics.update({f"data/window/{k}": v for k, v in window.items()})
         for key in total:
-            if key.split("/")[0] in {"family", "format", "pages", "requested_pages", "context", "requested_context"}:
-                metrics[f"sampling/observed/{key}"] = window[key] / max(1, window["examples"])
-                # Percentages use the globally summed example counts, not an
-                # average of rank percentages (ranks can consume different counts).
-                metrics[f"data/percent/{key}"] = 100 * total[key] / max(1, total["examples"])
-                metrics[f"data/window_percent/{key}"] = 100 * window[key] / max(1, window["examples"])
+            axis = key.split("/")[0]
+            if axis in {"family", "format", "group", "pages", "requested_pages", "context", "requested_context"}:
+                # Per-turn axes are shares of turns; per-sample axes of examples (equal
+                # for single-turn data).
+                unit = "turns" if axis in {"family", "format", "group"} and total.get("turns") else "examples"
+                metrics[f"sampling/observed/{key}"] = window[key] / max(1, window[unit] or window["examples"])
+                # Percentages use the globally summed counts, not an average of rank
+                # percentages (ranks can consume different counts).
+                metrics[f"data/percent/{key}"] = 100 * total[key] / max(1, total[unit])
+                metrics[f"data/window_percent/{key}"] = 100 * window[key] / max(1, window[unit] or window["examples"])
+        if total.get("turns"):
+            metrics["data/turns_per_sample"] = total["turns"] / max(1, total["examples"])
+            metrics["data/vision_token_share"] = total["vision_tokens"] / max(1, total["tokens"])
+        for key in total:
+            if key.startswith("density_localization/"):
+                bucket = key.split("/", 1)[1]
+                metrics[f"data/localization_per_sample/{bucket}"] = total[key] / max(1, total[f"density/{bucket}"])
         return metrics
 
 

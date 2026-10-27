@@ -254,8 +254,11 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         )
 
         self.adaptive_path = None
-        if self.data_args.comic_adaptive_family_weights:
-            if not (self.data_args.comic_catalog and self.data_args.comic_val_manifest and self.data_args.val_every > 0):
+        if self.data_args.comic_adaptive_family_weights or self.data_args.comic_hierarchical_sampling:
+            # Adaptive multipliers and the hierarchical sampling phase share one versioned file.
+            if (self.data_args.comic_adaptive_family_weights
+                    and not (self.data_args.comic_catalog and self.data_args.comic_val_manifest
+                             and self.data_args.val_every > 0)):
                 raise ValueError("Adaptive family weights need comic data and fixed-manifest validation")
             from data.comic_adaptive import empty_history, save_history
             self.adaptive_path = Path(self.training_args.output_dir) / "adaptive_family_weights.json"
@@ -641,9 +644,29 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             torch.distributed.all_reduce(pages, group=self.dp_mesh.get_group())
         self.data_progress = min(1.0, pages.item() / self.total_train_pages)
 
+    def update_sampling_phase(self):
+        """Hierarchical sampling: switch to the late group mix once data progress enters the
+        LR-decay window (last progress_decay_ratio, else 15%). Rank 0 appends one version;
+        workers read it for new samples and record it in restore keys."""
+        if self.adaptive_path is None or not self.data_args.comic_hierarchical_sampling:
+            return
+        from data.comic_sampling import LATE_FRACTION
+        late = self.training_args.progress_decay_ratio or LATE_FRACTION
+        if self.data_progress < 1 - late or getattr(self, "_late_phase", False):
+            return
+        self._late_phase = True
+        if self.rank() == 0:
+            from data.comic_adaptive import save_history, set_phase
+            history = json.loads(self.adaptive_path.read_text())
+            if set_phase(history, "late", self.global_step):
+                save_history(self.adaptive_path, history)
+                logger.info(f"hierarchical sampling: late phase from step {self.global_step} "
+                            f"(data progress {self.data_progress:.3f})")
+                wandb.log({"sampling/late_phase": 1}, step=self.global_step, commit=False)
+
     def update_family_weights(self, metrics):
         """Rank 0 appends an adaptive weight version; workers pick it up for new samples."""
-        if self.adaptive_path is None:
+        if self.adaptive_path is None or not self.data_args.comic_adaptive_family_weights:
             return
         from data.comic_adaptive import update, save_history
         args = self.data_args
@@ -1111,6 +1134,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
                 if optimizer_updated:
                     if self.total_train_pages:
                         self.update_data_progress()
+                        self.update_sampling_phase()
                     scheduler.step()
 
                     if _cprof_active and self.global_step >= _CPROF_STOP:

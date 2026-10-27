@@ -5,6 +5,13 @@ import json
 from pathlib import Path
 
 
+V2_DEFAULTS = {
+    "comic_drawn_references": True, "comic_turns_weights": {1: 1.0}, "comic_chain_probability": 0.0,
+    "comic_hierarchical_sampling": False, "comic_group_weights_file": "", "comic_density_multiplier": False,
+    "comic_count_with_boxes_probability": 0.0, "comic_graph_relations_probability": 0.0,
+}
+
+
 def contract(data, training, dp_size):
     from comic_maestro.instructions.compact import TaskCatalog
     from data.comic_stream import dataset_manifest
@@ -17,6 +24,11 @@ def contract(data, training, dp_size):
                 "val_batches", "comic_val_manifest",
                 "restore_dataloader_state"):
         settings.pop(key)
+    # Data v2 switches join the contract only when changed, so checkpoints written
+    # before they existed (adapter_version 9) still resume with default settings.
+    for key, default in V2_DEFAULTS.items():
+        if settings.get(key) == default:
+            settings.pop(key, None)
     template = Path(training.chat_template).read_bytes()
     return {
         "adapter_version": 9, "dataset": dataset_manifest(data.comic_root),

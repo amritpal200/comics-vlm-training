@@ -1,0 +1,99 @@
+{
+  "achieved": {
+    "multi": {
+      "late": {
+        "captions": 0.14705882352941135,
+        "counting": 0.1764705882352933,
+        "localization": 0.44117647058823434,
+        "structure": 0.08823529411764665,
+        "text": 0.14705882352941135
+      },
+      "main": {
+        "captions": 0.19999999999999984,
+        "counting": 0.1428571428571428,
+        "localization": 0.3142857142857141,
+        "structure": 0.17142857142857135,
+        "text": 0.17142857142857135
+      }
+    },
+    "single": {
+      "late": {
+        "captions": 0.10000000000000019,
+        "counting": 0.12000000000000004,
+        "identity": 0.10000000000000002,
+        "localization": 0.2999999999999989,
+        "relations": 0.22,
+        "structure": 0.060000000000000234,
+        "text": 0.09999999999999996
+      },
+      "main": {
+        "captions": 0.1400000000000004,
+        "counting": 0.10000000000000024,
+        "identity": 0.11999999999999982,
+        "localization": 0.2200000000000005,
+        "relations": 0.18000000000000058,
+        "structure": 0.1200000000000003,
+        "text": 0.1200000000000003
+      }
+    }
+  },
+  "availability": {
+    "multi": {
+      "captions": 1.0,
+      "counting": 1.0,
+      "localization": 1.0,
+      "structure": 1.0,
+      "text": 1.0
+    },
+    "single": {
+      "captions": 0.9996666666666667,
+      "counting": 1.0,
+      "identity": 0.9796666666666667,
+      "localization": 1.0,
+      "relations": 0.8986666666666666,
+      "structure": 1.0,
+      "text": 1.0
+    }
+  },
+  "density": true,
+  "multipliers": {
+    "multi": {
+      "late": {
+        "captions": 0.9999999999999991,
+        "counting": 0.9999999999999978,
+        "localization": 1.0,
+        "structure": 0.9999999999999978,
+        "text": 0.9999999999999991
+      },
+      "main": {
+        "captions": 0.9999999999999993,
+        "counting": 0.999999999999995,
+        "localization": 0.9999999999999962,
+        "structure": 1.0,
+        "text": 1.0
+      }
+    },
+    "single": {
+      "late": {
+        "captions": 0.8956231816206364,
+        "counting": 0.8990797206197527,
+        "identity": 0.9352266167505617,
+        "localization": 0.8990797206197575,
+        "relations": 1.0,
+        "structure": 0.8948184888325006,
+        "text": 0.8948184888325017
+      },
+      "main": {
+        "captions": 0.936884011594758,
+        "counting": 0.9122361379373738,
+        "identity": 0.973130639383831,
+        "localization": 0.9122361379373624,
+        "relations": 1.0,
+        "structure": 0.9360952331986356,
+        "text": 0.9360952331986356
+      }
+    }
+  },
+  "pages": 3000,
+  "windows": 150
+}

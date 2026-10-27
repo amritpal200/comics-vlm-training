@@ -386,6 +386,9 @@ class Data:
         self.comic_context_weights = {
             int(cap): float(weight) for cap, weight in self.comic_context_weights.items()
         }
+        self.comic_turns_weights = {
+            int(turns): float(weight) for turns, weight in self.comic_turns_weights.items()
+        }
 
     # must be an energon dataset. currently only CrudeWebdatasets are expected
     data_path: str = "NULL"
@@ -427,6 +430,28 @@ class Data:
     # Share of single-page character_identity / speaker_links / tail_links draws asked
     # as relations between numbered regions with an ID-pair answer (data/comic_variants.py).
     comic_relation_pairs_probability: float = 0.3
+    # ---- Data v2 (docs/COMIC_DATA_V2.md). Every default reproduces the baseline. ----
+    # False: no drawn-reference task at all (catalog "marked" recipes and extra marking).
+    # True keeps them, in single-turn samples only (a drawing changes the shared image).
+    comic_drawn_references: bool = True
+    # Questions per image view: {turns: weight}. Extra turns are drawn from the same
+    # pages, without leakage between turns (data/comic_turns.py). {1: 1.0} = one task.
+    comic_turns_weights: dict[int, float] = field(default_factory=lambda: {1: 1.0})
+    # Share of multi-turn samples asked as a grounded chain: detect(X) -> count(X) -> links.
+    comic_chain_probability: float = 0.0
+    # Skill group -> family -> category -> recipe sampling (data/comic_sampling.py)
+    # instead of flat family weights; the group mix moves to the late phase in the last
+    # 15% of data progress. comic_group_weights_file: availability correction fitted
+    # offline by utils/fit_comic_group_weights.py ("" = no correction).
+    comic_hierarchical_sampling: bool = False
+    comic_group_weights_file: str = ""
+    # Hierarchical only: crowded pages get more localization/relation/counting draws.
+    comic_density_multiplier: bool = False
+    # Share of counting draws answered as {"boxes": [...], "count": n} (counting_grounded).
+    comic_count_with_boxes_probability: float = 0.0
+    # Share of single-page speaker/tail/identity draws answered as a page graph:
+    # numbered node lists plus ID links, no boxes in the prompt (graph_* families).
+    comic_graph_relations_probability: float = 0.0
     # Adaptive family weights from validation (data/comic_adaptive.py): after each
     # validation from comic_adaptive_start_step, families improving least get a
     # slightly higher sampling weight (<= +-max_step per update, within

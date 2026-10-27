@@ -16,6 +16,10 @@ DETECTION_KEYS = {"panels": "panels", "character appearances": "characters", "ch
                   "texts": "texts", "text regions": "texts", "tails": "tails", "speech-bubble tails": "tails"}
 
 
+MASKED_FAMILIES = {"panel_masked_caption"}
+MASKED_MULTI_FAMILIES = {"sequence_panel_masked_caption", "sequence_masked_caption"}
+
+
 class NoTask(ValueError):
     """No enabled task for this anchor. Safe to skip; schema errors are fatal."""
 
@@ -45,7 +49,10 @@ class TaskSelector:
                  family_weights=None, context_weights=None,
                  max_attempts=8, identity_pair_share=None, identity_positive_share=.5,
                  identity_attempts=16, multi_detection_probability=0., paraphrases=None,
-                 paraphrase_probability=0., relation_pairs_probability=0.):
+                 paraphrase_probability=0., relation_pairs_probability=0.,
+                 drawn_references=True, hierarchical=False, group_correction=None,
+                 density_multiplier=False, count_with_boxes_probability=0.,
+                 graph_relations_probability=0.):
         from comic_maestro.instructions.context import weights_for
 
         if (len(page_probabilities) not in (3, 4)
@@ -84,12 +91,30 @@ class TaskSelector:
         if not 0 <= relation_pairs_probability <= 1:
             raise ValueError("relation_pairs_probability must be in [0, 1]")
         self.relation_pairs_probability = relation_pairs_probability
+        # Data v2 (data/comic_sampling.py); defaults keep the original behavior.
+        from data.comic_sampling import GroupCorrection
+        for name, value in (("count_with_boxes_probability", count_with_boxes_probability),
+                            ("graph_relations_probability", graph_relations_probability)):
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
+        self.drawn_references = drawn_references
+        self.hierarchical = hierarchical
+        self.group_correction = group_correction or GroupCorrection()
+        self.density_multiplier = density_multiplier
+        self.count_with_boxes_probability = count_with_boxes_probability
+        self.graph_relations_probability = graph_relations_probability
+        self.phase = "main"
         self.paraphraser = None
         if paraphrases and paraphrase_probability > 0:
             from data.comic_paraphrase import Paraphraser
             self.paraphraser = Paraphraser(paraphrases, catalog.data)
 
-    def select(self, documents, rng, *, requested_pages=None):
+    def select(self, documents, rng, *, requested_pages=None, allow_drawn=True):
+        """Return (task, pages used, page fallback). ``allow_drawn=False`` (multi-turn)
+        excludes tasks that draw on or mask the image."""
+        allow_drawn = allow_drawn and self.drawn_references
+        if self.hierarchical:
+            return self._select_hierarchical(documents, rng, requested_pages, allow_drawn)
         from data.comic_resolver import TrainingCompactResolver as CompactResolver
         from comic_maestro.instructions.context import bucket
         from comic_maestro.instructions.multipage import (
@@ -107,6 +132,8 @@ class TaskSelector:
             resolver = TrainingMultiPageResolver(documents[:count], self.catalog, context_sizer=self.sizer)
             available = {f: choices for f, choices in resolver.available().items()
                          if choices and self.weights.get(f, 1) > 0}
+            if not allow_drawn:
+                available = {f: c for f, c in available.items() if f not in MASKED_MULTI_FAMILIES}
             wanted = weighted_choice(list(self.context_weights), self.context_weights, rng)
             fallback = None
             for _ in range(self.max_attempts):
@@ -134,6 +161,12 @@ class TaskSelector:
             for cap, families in resolver.tasks["context_index"].items()
             if int(cap) in self.context_weights
         }
+        if not allow_drawn:
+            from data.comic_sampling import recipe_is_drawn
+            available = {cap: {f: kept for f, entries in families.items()
+                               if f not in MASKED_FAMILIES
+                               and (kept := [e for e in entries if not recipe_is_drawn(resolver, e[0])])}
+                         for cap, families in available.items()}
         available = {cap: families for cap, families in available.items() if families}
         if not available:
             raise NoTask("No enabled single-page task after multipage fallback")
@@ -155,6 +188,15 @@ class TaskSelector:
                 return task, 1, requested != 1
         if task["family"] != family:
             raise ValueError("context_index family does not match resolved recipe")
+        if self.graph_relations_probability > 0 or self.count_with_boxes_probability > 0:
+            variant = self._structure_variant(resolver, task, family, recipe, question, rng)
+            if variant is not None:
+                length = self.sizer.length(variant)
+                cap = bucket(length, self.sizer.config)
+                if cap in self.context_weights:
+                    variant.update(context_bucket=cap, requested_pages=requested, requested_context=cap,
+                                   estimated_context_tokens=length, recipe_index=recipe, question_index=question)
+                    return variant, 1, requested != 1
         if rng.random() < self.relation_pairs_probability:
             relations = self._region_relations(resolver, family, rng)
             if relations is not None:
@@ -282,6 +324,215 @@ class TaskSelector:
         return fallback
 
 
+    # ---- Data v2 (docs/COMIC_DATA_V2.md) --------------------------------------------
+
+    def _structure(self, resolver):
+        """The page's page_structure answer (all regions and links), or None."""
+        entry = next((e for families in resolver.tasks["context_index"].values()
+                      for e in families.get("page_structure", [])), None)
+        return None if entry is None else resolver.resolve(entry[0], entry[1])["output"]
+
+    def _structure_variant(self, resolver, task, family, recipe, question, rng):
+        """Grounded count or page graph built from page_structure; None if not drawn/eligible.
+        The rng is used only for an enabled variant, so disabled switches change nothing."""
+        from data.comic_sampling import category_of, recipe_phrase
+        from data.comic_variants import GRAPH_FAMILIES, graph_relations, grounded_count
+
+        if family == "counting" and self.count_with_boxes_probability > 0:
+            if rng.random() < self.count_with_boxes_probability:
+                structure = self._structure(resolver)
+                category = task.get("category") or category_of(recipe_phrase(resolver, recipe, question))
+                if structure is not None:
+                    variant = grounded_count(task, structure, category, rng)
+                    if variant is not None:
+                        variant["category"] = category
+                    return variant
+        if family in GRAPH_FAMILIES and self.graph_relations_probability > 0:
+            if rng.random() < self.graph_relations_probability:
+                structure = self._structure(resolver)
+                return None if structure is None else graph_relations(structure, family, rng)
+        return None
+
+    def _eligible_entries(self, resolver, allow_drawn):
+        """family -> [(recipe, question, length, cap)] over enabled context buckets."""
+        from data.comic_sampling import recipe_is_drawn
+        out = {}
+        for cap, families in resolver.tasks["context_index"].items():
+            if int(cap) not in self.context_weights:
+                continue
+            for family, entries in families.items():
+                if self.weights.get(family, 1) <= 0 or (not allow_drawn and family in MASKED_FAMILIES):
+                    continue
+                for recipe, question, length in entries:
+                    if not allow_drawn and recipe_is_drawn(resolver, recipe):
+                        continue
+                    out.setdefault(family, []).append((recipe, question, length, int(cap)))
+        return out
+
+    def _pick_entry(self, resolver, family, entries, rng):
+        """Category (detection/counting), then whole-page vs partial, then a recipe uniformly,
+        then one of its questions by context weight. Returns (entry, category)."""
+        from data.comic_sampling import (CATEGORY_WEIGHTS, WHOLE_PAGE_SHARE, category_of,
+                                         is_whole_page, recipe_phrase, weighted_pick)
+        category = None
+        if family in ("detection", "counting"):
+            by_category = {}
+            for e in entries:
+                phrase = recipe_phrase(resolver, e[0], e[1])
+                by_category.setdefault(category_of(phrase), []).append((e, is_whole_page(phrase)))
+            by_category.pop(None, None)
+            if by_category:
+                category = weighted_pick({c: CATEGORY_WEIGHTS.get(c, .1) for c in by_category}, rng)
+                tagged = by_category[category]
+                whole = [e for e, w in tagged if w]
+                partial = [e for e, w in tagged if not w]
+                if whole and partial:
+                    entries = whole if rng.random() < WHOLE_PAGE_SHARE else partial
+                else:
+                    entries = whole or partial
+        recipes = sorted({e[0] for e in entries})
+        recipe = recipes[rng.randrange(len(recipes))]
+        options = [e for e in entries if e[0] == recipe]
+        weights = [self.context_weights.get(e[3], 0.) or 1e-9 for e in options]
+        return rng.choices(options, weights=weights)[0], category
+
+    def _select_hierarchical(self, documents, rng, requested_pages, allow_drawn):
+        from comic_maestro.instructions.multipage import consecutive
+
+        requested = (rng.choices(range(1, len(self.page_probabilities) + 1), weights=self.page_probabilities)[0]
+                     if requested_pages is None else requested_pages)
+        count = min(requested, len(documents))
+        if count >= 2:
+            if any(not consecutive(a, b) for a, b in zip(documents[:count], documents[1:count])):
+                raise ValueError("Sequential group contains nonconsecutive pages.")
+            task = self._select_multi_hierarchical(documents[:count], rng, allow_drawn)
+            if task is not None:
+                task.update(requested_pages=requested)
+                return task, count, count != requested
+        task = self._select_single_hierarchical(documents[0], rng, allow_drawn)
+        task.update(requested_pages=requested)
+        return task, 1, requested != 1
+
+    def _select_single_hierarchical(self, document, rng, allow_drawn, *, exclude_groups=()):
+        from comic_maestro.instructions.context import bucket
+        from data.comic_resolver import TrainingCompactResolver as CompactResolver
+        from data.comic_sampling import (FAMILY_WEIGHTS, SINGLE_GROUPS, density_multiplier,
+                                         family_group, group_weights, weighted_pick)
+
+        resolver = CompactResolver(document, self.catalog)
+        eligible = self._eligible_entries(resolver, allow_drawn)
+        groups = {}
+        for family in eligible:
+            group = family_group(family)
+            if group is not None and group not in exclude_groups:
+                groups.setdefault(group, []).append(family)
+        if not groups:
+            raise NoTask("No enabled single-page task in any skill group")
+        density = density_multiplier(document) if self.density_multiplier else 1.0
+        group = weighted_pick(group_weights(groups, self.phase, "single", self.group_correction, density), rng)
+        family = weighted_pick({f: FAMILY_WEIGHTS.get(f, 1.) for f in groups[group]}, rng)
+        if family == "character_identity" and self.identity_pair_share is not None:
+            recipe, question, length, task = self._balanced_identity(
+                resolver, [e[:3] for e in eligible[family]], rng)
+            category = None
+        else:
+            (recipe, question, length, _), category = self._pick_entry(resolver, family, eligible[family], rng)
+            task = resolver.resolve(recipe, question)
+        if task["family"] != family:
+            raise ValueError("context_index family does not match resolved recipe")
+        task["category"] = category
+        task.update(skill_group=group)
+        variant = None
+        if family == "detection" and category is not None and rng.random() < self.multi_detection_probability:
+            combined = self._combined_detection(resolver, rng)
+            if combined is not None:
+                variant, length = combined
+                variant["categories"] = [c for c in (DETECTION_KEYS.get(n) for n in variant["combined_categories"])]
+        if variant is None:
+            variant = self._structure_variant(resolver, task, family, recipe, question, rng)
+            if variant is not None:
+                length = self.sizer.length(variant)
+        if variant is None and rng.random() < self.relation_pairs_probability:
+            relations = self._region_relations(resolver, family, rng)
+            if relations is not None:
+                variant, length = relations
+        if variant is not None:
+            variant.update(skill_group=group, category=variant.get("category", category))
+            task = variant
+        else:
+            self._paraphrase(task, rng, lambda: self.paraphraser.single_page(task, resolver, recipe, question, rng))
+        cap = bucket(length, self.sizer.config)
+        task.update(context_bucket=cap, requested_context=cap, estimated_context_tokens=length,
+                    recipe_index=recipe, question_index=question)
+        return task
+
+    def _select_multi_hierarchical(self, documents, rng, allow_drawn):
+        """Group -> family -> parameter among the multi-page families; None if nothing fits."""
+        from comic_maestro.instructions.context import bucket
+        from comic_maestro.instructions.multipage import TaskTooLarge
+        from data.comic_multipage import TrainingMultiPageResolver
+        from data.comic_sampling import MULTI_GROUPS, family_group, group_weights, weighted_pick
+
+        resolver = TrainingMultiPageResolver(documents, self.catalog, context_sizer=self.sizer)
+        available = {f: c for f, c in resolver.available().items()
+                     if c and self.weights.get(f, 1) > 0 and family_group(f, multi=True) is not None
+                     and (allow_drawn or f not in MASKED_MULTI_FAMILIES)}
+        for _ in range(self.max_attempts):
+            groups = {}
+            for family in available:
+                groups.setdefault(family_group(family, multi=True), []).append(family)
+            if not groups:
+                return None
+            group = weighted_pick(group_weights(groups, self.phase, "multi", self.group_correction), rng)
+            family = groups[group][rng.randrange(len(groups[group]))]
+            try:
+                task = resolver.resolve(family, rng.choice(available[family]),
+                                        rng.randrange(len(resolver.templates[family])))
+            except TaskTooLarge:
+                continue
+            cap = bucket(task["estimated_context_tokens"], self.sizer.config)
+            if cap in self.context_weights:
+                self._paraphrase(task, rng, lambda: self.paraphraser.multi_page(task, rng))
+                task.update(context_bucket=cap, requested_context=cap, skill_group=group, category=None)
+                return task
+        return None
+
+    def chain(self, document, rng):
+        """Grounded chain on one page: detect(X) -> count(X) -> links (ID pairs). Returns the
+        tasks in order, or None when the page lacks a whole-page detection/count of a
+        category with links."""
+        from data.comic_resolver import TrainingCompactResolver as CompactResolver
+        from data.comic_sampling import category_of, is_whole_page, recipe_phrase
+        from data.comic_variants import region_relations
+
+        resolver = CompactResolver(document, self.catalog)
+        eligible = self._eligible_entries(resolver, allow_drawn=False)
+        whole = {}
+        for family in ("detection", "counting"):
+            for e in eligible.get(family, []):
+                phrase = recipe_phrase(resolver, e[0], e[1])
+                if is_whole_page(phrase):
+                    whole.setdefault((family, category_of(phrase)), []).append(e)
+        categories = [c for c in ("characters", "texts", "tails")
+                      if ("detection", c) in whole and ("counting", c) in whole]
+        structure = self._structure(resolver)
+        if not categories or structure is None:
+            return None
+        category = categories[rng.randrange(len(categories))]
+        tasks = []
+        for family in ("detection", "counting"):
+            options = whole[(family, category)]
+            recipe, question, _, _ = options[rng.randrange(len(options))]
+            task = resolver.resolve(recipe, question)
+            task.update(category=category, chain=True, recipe_index=recipe, question_index=question)
+            tasks.append(task)
+        relation = region_relations(structure, "tail_links" if category == "tails" else "speaker_links", rng)
+        if relation is not None:
+            relation.update(chain=True)
+            tasks.append(relation)
+        return tasks
+
+
 def render_messages(task, page_count, answer_format="json", rng=None):
     """Return (messages, format actually used). Only explicit task input enters
     the prompt; hidden annotations never do. ``rng`` picks the format wording/layout
@@ -313,3 +564,23 @@ def render_messages(task, page_count, answer_format="json", rng=None):
 
 def messages_for(task, page_count, answer_format="json", rng=None):
     return render_messages(task, page_count, answer_format, rng)[0]
+
+
+def render_conversation(tasks, page_count, formats, rng=None):
+    """Multi-turn messages: the first turn carries the images exactly as in
+    render_messages; later turns ask further questions about the same images.
+    ``formats``: one answer format per task. Returns (messages, formats used)."""
+    from data.comic_formats import render_answer
+
+    rng = rng or random.Random(0)
+    messages, used = render_messages(tasks[0], page_count, formats[0], rng)
+    used = [used]
+    for task, answer_format in zip(tasks[1:], formats[1:]):
+        instruction, answer, actual = render_answer(task["output"], answer_format, rng, task.get("family"))
+        prompt = task["instruction"]
+        if task.get("input"):
+            prompt += "\nReference data: " + json.dumps(task["input"], ensure_ascii=False, allow_nan=False)
+        messages += [{"role": "user", "content": [{"type": "text", "text": prompt + "\n" + instruction}]},
+                     {"role": "assistant", "content": [{"type": "text", "text": answer}]}]
+        used.append(actual)
+    return messages, used
