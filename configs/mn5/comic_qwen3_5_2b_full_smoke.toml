@@ -75,9 +75,9 @@ comic_paraphrases = "assets/comic_question_paraphrases.json"
 comic_paraphrase_probability = 0.5
 comic_relation_pairs_probability = 0.3
 # Small validation-driven reweighting of task families (data/comic_adaptive.py).
-# Optional: switch per run with --data.comic-adaptive-family-weights /
-# --data.no-comic-adaptive-family-weights (or edit this line).
-comic_adaptive_family_weights = true
+# Off by default; enable explicitly with --data.comic-adaptive-family-weights
+# (or set true here). Run 2 (job 48041409) used it.
+comic_adaptive_family_weights = false
 comic_adaptive_start_step = 50 # smoke: reference at 25, first update at 50
 comic_adaptive_rate = 0.5
 comic_adaptive_max_step = 0.1 # at most +-10% per validation
