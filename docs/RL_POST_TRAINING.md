@@ -135,8 +135,10 @@ from never letting the GPU wait for the CPU:
 - **Large batches:** `prompts_per_rank = 8` × 8 rollouts ≈ 90 sequences per call (`generation_rows`
   up to 256). Prompts are sorted by length cap and expected answer length to reduce padding.
 - **Memory:** the generation KV cache is freed before the training passes.
-- **Same budget as the plan:** 75 rollout batches × 128 prompts × 4 updates = 300 optimizer updates
-  and 9.6k prompts (both RA and RB).
+- **Budget (both RA and RB):** 200 rollout batches × 128 prompts × 4 updates = 800 optimizer updates
+  and 25.6k prompts, about 8 h on 4 nodes. The plan's 300 updates are reached at batch 75. A checkpoint
+  is saved every 100 updates and none is deleted (`checkpoint_keep_last = 0`), so a checkpoint from
+  before any late degradation can be chosen by benchmark.
 - **Logged per step:**
   - `rl/time/{prompts,generate,rewards,logprobs,update}`;
   - `rl/rollout_tokens_per_s_per_gpu`;

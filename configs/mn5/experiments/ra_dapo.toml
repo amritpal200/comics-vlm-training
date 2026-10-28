@@ -5,7 +5,8 @@
 # Baseline: run 1 step 2393 (all RL tracks start from it, as required by 00_RL_GENERAL.md).
 # Changes: online RL with the shared reward; LLM + projector trained, ViT frozen; lr 1e-6,
 #   warmup 10; one SFT step every 10 RL steps on the data-v2 pipeline (integer coordinates).
-# 2026-10-28: reuse factor 2 -> 4 for RA and RB (75 rollout batches, 300 updates).
+# 2026-10-28: reuse factor 2 -> 4 for RA and RB; length 200 rollout batches = 800 updates (~8 h),
+#   a checkpoint every 100 updates, none deleted.
 # Frozen copy: edit a new config for new work, not this file.
 [model]
 model_name = "Qwen/Qwen3.5-2B"
@@ -19,12 +20,12 @@ model_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/models/comic-qwen3.5-2b-3
 output_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/training_runs/qwen3_5_2b_full_pass"
 chat_template = "assets/chat_template_sft.jinja"
 random_init = false
-total_steps = 330 # scheduler length: 75 rollout batches x 4 updates + 25 SFT guard steps (+5 margin)
+total_steps = 880 # scheduler length: 200 rollout batches x 4 updates + 67 SFT guard steps (+13 margin)
 until_data_exhausted = false # tail of ranks dropping out hurt job 47903474; use data_passes
 data_passes = 0 # RL stops after rl.steps
 save_steps = 25 # rollout batches (= 100 optimizer updates)
 extra_save_steps = []
-checkpoint_keep_last = 3
+checkpoint_keep_last = 0 # keep every checkpoint: RL can degrade later, pick by benchmarks
 save_best_checkpoint = true
 best_checkpoint_metric = "val/macro_family_loss"
 warmup_steps = 10
@@ -146,8 +147,8 @@ log_topk = false
 objective = "dapo"
 prompts = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/rl_prompts/v1"
 # Sized for GPU utilization: 8 prompts/rank -> ~90 sequences per generate call (4 gave ~40).
-# 75 rollout batches x 128 prompts x 4 updates = the plan's 300 updates (9.6k prompts).
-steps = 75 # rollout batches x 4 updates = 300 optimizer updates (plan)
+# 200 rollout batches x 128 prompts x 4 updates = 800 updates (25.6k prompts, no repeats).
+steps = 200 # rollout batches x 4 updates = 800 optimizer updates (~8 h on 4 nodes)
 prompts_per_rank = 8 # 4 nodes x 4 GPUs -> 128 prompts x 8 rollouts per rollout batch
 group_size = 8
 temperature = 1.0
