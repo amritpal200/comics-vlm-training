@@ -170,3 +170,21 @@ from never letting the GPU wait for the CPU:
   - **Per-prompt caps:** `min(cap, max(64, 3 × reference answer tokens))`.
   - **OOM split:** a call that runs out of memory is split in half.
   - `generation_rows` 256 → 128: 256 rows ran out of memory during image prefill on the shared GPU.
+
+### Smoke tests 2026-10-28 (1 node, 25 rollout batches, 4 mini-batches; jobs 48205072 RA, 48207616 RB)
+
+- **Both trained all 25 rollout batches**: about 110 s per rollout batch (generation about 45 s),
+  32 valid groups per step, with 45–55% of groups discarded (all 8 answers scored the same). Mean
+  answer length was about 130 tokens. RA token clip fraction was 0.002–0.004 per side.
+- **Both crashed at the first family re-check (batch 25)**: cuDNN attention failed with CUDA error 2
+  (out of memory) while generating long graph answers. The OOM split did not catch it (it was not
+  a `torch.OutOfMemoryError`). Fixed: generation empties the PyTorch cache first, and cuDNN
+  out-of-memory errors also split the call. Checkpoint saving and validation (also at batch 25) were
+  never reached, so they are still untested.
+- **SFT-step logs were dropped by W&B** (deferred one SFT step, then older than the RL steps). Fixed:
+  flushed right after the SFT step.
+- **The console clip line showed DAPO's token clip (always 0) for GSPO.** It now shows the sequence
+  clip fraction.
+- **SFT guard:** the first guard step had loss 1.09 and grad norm 45 (clipped to 1). Later steps
+  fell to 0.43 / 3.0. The guard uses the data-v2 pipeline (new task forms, integer coordinates),
+  which run 1 never trained on, so it also teaches new data, equally for RA and RB.

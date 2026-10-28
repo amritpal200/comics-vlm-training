@@ -190,6 +190,31 @@ class GenerationBucketTests(unittest.TestCase):
         caps = sorted(c for call in calls[1:] for c in call)
         self.assertEqual(caps, [64, 64, 64, 64, 1500, 1800])
 
+    def test_cudnn_oom_splits_and_other_errors_raise(self):
+        """A cuDNN kernel launch that fails for memory (CUDA error 2) splits the call like an OOM."""
+        from rl.generation import RolloutGenerator
+        gen = object.__new__(RolloutGenerator)
+        calls = []
+
+        def fake_chunk(chunk, prompts, caps, results, n, greedy, temperature, top_p):
+            if len(chunk) > 1 and not calls:
+                calls.append("oom")
+                raise RuntimeError('cuDNN SDPA execution failed with error code ["CUDNN_BACKEND_API_FAILED"]: '
+                                   'failed with message: err 2 != CUDA_SUCCESS')
+            calls.append(len(chunk))
+            for i in chunk:
+                results[i] = [i] * n
+        gen._generate_chunk = fake_chunk
+        out = gen.generate([{"cap": 64}] * 4, n=1, max_new_tokens=64, seed=0, batch_rows=16)
+        self.assertEqual(out, [[i] for i in range(4)])
+        self.assertEqual(calls, ["oom", 2, 2])
+
+        def broken(*args):
+            raise RuntimeError("shape mismatch")
+        gen._generate_chunk = broken
+        with self.assertRaises(RuntimeError):
+            gen.generate([{"cap": 64}] * 2, n=1, max_new_tokens=64, seed=0, batch_rows=16)
+
 
 class PromptSetTests(unittest.TestCase):
     """Builder + materialize on the synthetic TARs: reference answers score 1."""

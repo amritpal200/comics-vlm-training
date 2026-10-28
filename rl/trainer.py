@@ -418,10 +418,12 @@ class RLTrainer(Trainer):
             elif kind == "entropy_sum":
                 log[f"rl/entropy/{name}"] = total[key] / max(1, total[f"entropy_n/{name}"])
         wandb.log(log, step=self.global_step)
-        logger.info("RL step %d: reward %s | valid groups %d/%d | clip low %.3f high %.3f | len %.0f | %.1fs (gen %.1fs)",
+        clip = "seq_clip" if "rl/seq_clip_low_fraction" in log else "clip"   # GSPO: per response; DAPO: per token
+        logger.info("RL step %d: reward %s | valid groups %d/%d | %s low %.3f high %.3f | len %.0f | %.1fs (gen %.1fs)",
                     self.rl_state["step"],
                     {k.split("/")[-1]: round(v, 3) for k, v in log.items() if k.startswith("rl/pool_reward/")},
-                    total["valid_groups"], total["groups"], log["rl/clip_low_fraction"], log["rl/clip_high_fraction"],
+                    total["valid_groups"], total["groups"], clip,
+                    log[f"rl/{clip}_low_fraction"], log[f"rl/{clip}_high_fraction"],
                     log["rl/response_length"], log["rl/step_time"], log["rl/generation_time"])
 
     # ---- cold start: re-enable excluded families (R0.4) --------------------------------------
@@ -461,6 +463,7 @@ class RLTrainer(Trainer):
             self._sft_iterator = self.batch_generator()
         batches = [next(self._sft_iterator) for _ in range(max(1, self.current_accum_target))]
         self.train_step(batches, optimizer)   # increments global_step and logs like SFT
+        self._flush_log()   # emit now: deferred to the next SFT step, W&B drops it (step already passed)
         scheduler.step()
 
     # ---- state and loop --------------------------------------------------------------------

@@ -15,6 +15,16 @@ from pathlib import Path
 import torch
 
 
+def _is_oom(error):
+    """Out of memory, also when it surfaces inside cuDNN attention as a failed kernel launch
+    (CUDA error 2), as in the RL smoke tests 48205072 / 48207616."""
+    if isinstance(error, torch.OutOfMemoryError):
+        return True
+    text = str(error)
+    return isinstance(error, RuntimeError) and ("out of memory" in text or
+                                                ("CUDNN" in text and "err 2 " in text))
+
+
 @dataclass
 class Rollout:
     response_ids: list      # sampled tokens, including the final <|im_end|> when present
@@ -73,6 +83,7 @@ class RolloutGenerator:
         length_ratio x reference answer tokens)): runaway answers stop early (they would be
         truncated -> reward 0 anyway). A call that runs out of memory is split in half."""
         torch.manual_seed(seed)
+        torch.cuda.empty_cache()   # training blocks cached by PyTorch leave no room for cuDNN otherwise
         caps = []
         for p in prompts:
             cap = p.get("cap", max_new_tokens)
@@ -95,7 +106,9 @@ class RolloutGenerator:
             chunk = chunks.pop(0)
             try:
                 self._generate_chunk(chunk, prompts, caps, results, n, greedy, temperature, top_p)
-            except torch.OutOfMemoryError:
+            except (torch.OutOfMemoryError, RuntimeError) as error:
+                if not _is_oom(error):
+                    raise
                 torch.cuda.empty_cache()
                 if len(chunk) == 1:
                     raise
