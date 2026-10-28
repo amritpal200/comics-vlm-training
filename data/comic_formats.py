@@ -181,6 +181,27 @@ _DICT_KEYS = {
 }
 _BOX_KEYS = ("box", "bbox", "bbox_2d", "bounding_box", "coordinates")
 _CORNERS = (("x1", "y1", "x2", "y2"), ("xmin", "ymin", "xmax", "ymax"))
+_GROUP_KEYS = ("boxes", "members", "appearances")
+_TEXT_KEYS = ("text", "value", "item")
+_RENAME_KEYS = ("box", "bbox_2d", "bounding_box")
+# Format pools: "sft" is what supervised training uses; "rl" holds key names and layouts
+# SFT never used (RL rewards following them); "heldout" is used only to evaluate
+# generalization to unseen formats. Instruction wording is shared; only names differ.
+POOLS = {
+    "sft": {"dict": _DICT_KEYS, "box": _BOX_KEYS, "corners": _CORNERS, "group": _GROUP_KEYS,
+            "text": _TEXT_KEYS, "rename": _RENAME_KEYS},
+    "rl": {"dict": {"int": ("number", "n"), "bool": ("is_true", "flag"), "str": ("content", "reply"),
+                    "box": ("region", "rect"), "boxes": ("regions", "rects"),
+                    "box_groups": ("identities", "sets"), "strings": ("lines", "entries"),
+                    "other": ("payload", "content")},
+           "box": ("rect", "region", "bounds"), "corners": (("left", "top", "right", "bottom"),),
+           "group": ("items", "instances"), "text": ("line", "string"), "rename": ("rect", "region")},
+    "heldout": {"dict": {"int": ("quantity",), "bool": ("verdict",), "str": ("message",), "box": ("location",),
+                         "boxes": ("locations",), "box_groups": ("characters",), "strings": ("records",),
+                         "other": ("response",)},
+                "box": ("location", "span"), "corners": (("x_min", "y_min", "x_max", "y_max"),),
+                "group": ("occurrences",), "text": ("entry",), "rename": ("location",)},
+}
 
 
 def _normal(output, kind, rng):
@@ -207,98 +228,228 @@ def _list(output, kind, rng):
                        "Answer with a one-element JSON list.")), dumps([output])
 
 
-def _dictionary(output, kind, rng):
-    key = rng.choice(_DICT_KEYS[kind])
+def _dictionary(output, kind, rng, pool="sft"):
+    key = rng.choice(POOLS[pool]["dict"][kind])
     instruction = rng.choice((
         f'Return a JSON object with the single key "{key}".',
         f'Respond with a JSON object of the form {{"{key}": ...}}.',
         f'Put the answer in a JSON object under the key "{key}", with no other keys.',
     ))
-    return instruction, dumps({key: output})
+    return instruction, dumps({key: output}), {"key": key}
 
 
-def _structured_options(output, kind):
-    """Shape-specific lossless layouts; each returns (instruction choices, answer)."""
+def _structured_options(output, kind, pool="sft"):
+    """Shape-specific lossless layouts; each returns (instruction choices, answer, layout).
+    ``layout`` names the structure so parse_answer can invert it exactly."""
+    names = POOLS[pool]
     options = []
     if kind == "boxes":
-        for key in _BOX_KEYS:
+        for key in names["box"]:
             options.append(((
                 f'Return a JSON array of objects, each with the key "{key}" holding [x1, y1, x2, y2].',
                 f'Format each box as an object {{"{key}": [x1, y1, x2, y2]}} inside a JSON list.',
                 f'Answer with a JSON list where every element looks like {{"{key}": [x1, y1, x2, y2]}}.',
-            ), dumps([{key: b} for b in output])))
-        for names in _CORNERS:
-            fields = ", ".join(f'"{n}"' for n in names)
+            ), dumps([{key: b} for b in output]), {"layout": "box_objects", "key": key}))
+        for corners in names["corners"]:
+            fields = ", ".join(f'"{n}"' for n in corners)
             options.append(((
                 f"Return a JSON list of objects with the keys {fields} for each box.",
                 f"Write every box as a JSON object with keys {fields}, inside a JSON list.",
-            ), dumps([dict(zip(names, b)) for b in output])))
+            ), dumps([dict(zip(corners, b)) for b in output]), {"layout": "corner_objects", "names": list(corners)}))
         options.append(((
             "Return a JSON list of boxes, each written as [x1, y1, x2, y2].",
             "Answer with a JSON array of [x1, y1, x2, y2] boxes.",
-        ), dumps(output)))
+        ), dumps(output), {"layout": "json"}))
     elif kind == "box":
-        for key in _BOX_KEYS:
+        for key in names["box"]:
             options.append(((
                 f'Return a JSON object {{"{key}": [x1, y1, x2, y2]}}.',
                 f'Answer with a JSON object whose only key "{key}" holds [x1, y1, x2, y2].',
-            ), dumps({key: output})))
-        for names in _CORNERS:
-            fields = ", ".join(f'"{n}"' for n in names)
+            ), dumps({key: output}), {"layout": "box_object", "key": key}))
+        for corners in names["corners"]:
+            fields = ", ".join(f'"{n}"' for n in corners)
             options.append(((f"Return the box as a JSON object with the keys {fields}.",),
-                            dumps(dict(zip(names, output)))))
-        options.append((("Return the box as a JSON list [x1, y1, x2, y2].",), dumps(output)))
+                            dumps(dict(zip(corners, output))), {"layout": "corner_object", "names": list(corners)}))
+        options.append((("Return the box as a JSON list [x1, y1, x2, y2].",), dumps(output), {"layout": "json"}))
     elif kind == "box_groups":
-        for key in ("boxes", "members", "appearances"):
+        for key in names["group"]:
             options.append(((
                 f'Return a JSON list of groups, each an object {{"{key}": [[x1, y1, x2, y2], ...]}}.',
                 f'Write each group as a JSON object with the key "{key}" listing its boxes, inside a JSON list.',
-            ), dumps([{key: g} for g in output])))
+            ), dumps([{key: g} for g in output]), {"layout": "group_objects", "key": key}))
     elif kind == "bool":
         options.append((("Answer yes or no.", "Reply with only yes or no."),
-                        "yes" if output else "no"))
+                        "yes" if output else "no", {"layout": "yes_no"}))
     elif kind == "str":
         options.append((("Return the answer as a JSON string.",
-                         "Answer with a single JSON string."), dumps(output)))
+                         "Answer with a single JSON string."), dumps(output), {"layout": "json"}))
     elif kind == "strings":
         # Line layouts are lossless only for nonempty single-line items.
         if output and all(s and "\n" not in s and s == s.strip() for s in output):
             options.append((("Write one item per line, with no numbering.",
                              "Put each item on its own line, without numbers or bullets."),
-                            "\n".join(output)))
+                            "\n".join(output), {"layout": "lines"}))
             options.append((('Write each item on its own line, numbered "1.", "2.", and so on.',),
-                            "\n".join(f"{i}. {s}" for i, s in enumerate(output, 1))))
-        for key in ("text", "value", "item"):
+                            "\n".join(f"{i}. {s}" for i, s in enumerate(output, 1)), {"layout": "numbered_lines"}))
+        for key in names["text"]:
             options.append(((f'Return a JSON list of objects, each with the key "{key}".',
                              f'Answer with a JSON array whose elements look like {{"{key}": "..."}}.'),
-                            dumps([{key: s} for s in output])))
+                            dumps([{key: s} for s in output]), {"layout": "text_objects", "key": key}))
     if has_key(output, "bbox"):
         # Structured answers (page structure, captions/OCR with boxes, navigation).
-        for key in ("box", "bbox_2d", "bounding_box"):
+        for key in names["rename"]:
             if not has_key(output, key):
                 options.append(((f'Return the answer as JSON and name every bounding-box field "{key}".',
                                  f'Answer in JSON, using the key "{key}" for every box.'),
-                                dumps(rename_key(output, "bbox", key))))
+                                dumps(rename_key(output, "bbox", key)), {"layout": "renamed_bbox", "key": key}))
     return options
+
+
+def render_answer_with_spec(output, answer_format, rng, family=None, coordinate_format="", pool="sft"):
+    """render_answer plus the format spec that parse_answer needs to invert the answer.
+    Uses the rng exactly like render_answer (same instruction and answer)."""
+    output = format_coordinates(output, family, coordinate_format)
+    if answer_format == "json":  # legacy fixed wording
+        return ("Return the answer as a JSON value, without a Markdown code block.", dumps(output), "json",
+                {"format": "json"})
+    if answer_format == "wrapped":  # legacy fixed key
+        return ('Return a JSON object with the single key "answer".', dumps({"answer": output}), "wrapped",
+                {"format": "dictionary", "key": "answer"})
+    if answer_format not in FORMATS:
+        raise ValueError(f"Unsupported answer format: {answer_format}")
+    kind = _kind(output, family)
+    spec = {"kind": kind, "family": family, "coordinate_format": coordinate_format, "pool": pool}
+    if answer_format == "structured":
+        options = _structured_options(output, kind, pool)
+        if not options:
+            answer_format = "dictionary"  # no shape-specific layout for this answer
+        else:
+            instructions, answer, layout = rng.choice(options)
+            return rng.choice(instructions), answer, "structured", {**spec, "format": "structured", **layout}
+    if answer_format == "dictionary":
+        instruction, answer, extra = _dictionary(output, kind, rng, pool)
+        return instruction, answer, "dictionary", {**spec, "format": "dictionary", **extra}
+    if answer_format == "list":
+        instruction, answer = _list(output, kind, rng)
+        return instruction, answer, "list", {**spec, "format": "list", "wrapped": not isinstance(output, list)}
+    instruction, answer = _normal(output, kind, rng)
+    return instruction, answer, "normal", {**spec, "format": "normal"}
 
 
 def render_answer(output, answer_format, rng, family=None, coordinate_format=""):
     """Return (format instruction, assistant answer text, format actually used)."""
-    output = format_coordinates(output, family, coordinate_format)
-    if answer_format == "json":  # legacy fixed wording
-        return "Return the answer as a JSON value, without a Markdown code block.", dumps(output), "json"
-    if answer_format == "wrapped":  # legacy fixed key
-        return 'Return a JSON object with the single key "answer".', dumps({"answer": output}), "wrapped"
-    if answer_format not in FORMATS:
-        raise ValueError(f"Unsupported answer format: {answer_format}")
-    kind = _kind(output, family)
-    if answer_format == "structured":
-        options = _structured_options(output, kind)
-        if not options:
-            answer_format = "dictionary"  # no shape-specific layout for this answer
-        else:
-            instructions, answer = rng.choice(options)
-            return rng.choice(instructions), answer, "structured"
-    render = {"normal": _normal, "list": _list, "dictionary": _dictionary}[answer_format]
-    instruction, answer = render(output, kind, rng)
-    return instruction, answer, answer_format
+    instruction, answer, used, _ = render_answer_with_spec(output, answer_format, rng, family, coordinate_format)
+    return instruction, answer, used
+
+
+# ---- strict parsing (RL rewards): the exact inverse of render_answer_with_spec ----------
+
+class ParseError(ValueError):
+    """The answer does not follow the requested format (reward 0)."""
+
+
+_TOKEN = None
+
+
+def _json(text):
+    global _TOKEN
+    if _TOKEN is None:
+        import re
+        _TOKEN = re.compile(r"<c(\d{1,4})>")
+    text = _TOKEN.sub(r"\1", text)  # coordinate tokens -> numbers
+    if text != text.strip() and text.strip().startswith("```"):
+        raise ParseError("Markdown fence")
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError) as error:
+        raise ParseError(f"invalid JSON: {error}") from error
+
+
+def _need(condition, message):
+    if not condition:
+        raise ParseError(message)
+
+
+def _check_kind(value, kind):
+    """Shape check against the answer kind of the reference."""
+    if kind == "int":
+        _need(isinstance(value, int) and not isinstance(value, bool), "expected an integer")
+    elif kind == "bool":
+        _need(isinstance(value, bool), "expected a boolean")
+    elif kind == "str":
+        _need(isinstance(value, str), "expected a string")
+    elif kind == "box":
+        _need(is_box(value), "expected a box")
+    elif kind == "boxes":
+        _need(isinstance(value, list) and all(is_box(b) for b in value), "expected a list of boxes")
+    elif kind == "box_groups":
+        _need(isinstance(value, list) and all(isinstance(g, list) and g and all(is_box(b) for b in g)
+                                              for g in value), "expected groups of boxes")
+    elif kind == "strings":
+        _need(isinstance(value, list) and all(isinstance(s, str) for s in value), "expected a list of strings")
+    return value
+
+
+def parse_answer(text, spec):
+    """Canonical answer from a model response, or ParseError if it does not follow `spec`
+    (from render_answer_with_spec). Leading/trailing whitespace is ignored; anything else
+    (prose, Markdown fences, other keys or layouts, truncation) is an error."""
+    if not isinstance(text, str):
+        raise ParseError("no text")
+    text = text.strip()
+    kind, fmt = spec.get("kind"), spec["format"]
+    if fmt == "json":
+        return _json(text)
+    if fmt == "normal":
+        if kind == "str":
+            _need(text != "", "empty answer")
+            return text
+        return _check_kind(_json(text), kind)
+    if fmt == "list":
+        value = _json(text)
+        _need(isinstance(value, list), "expected a JSON list")
+        if spec.get("wrapped"):
+            _need(len(value) == 1, "expected a one-element list")
+            value = value[0]
+        return _check_kind(value, kind)
+    if fmt == "dictionary":
+        value = _json(text)
+        _need(isinstance(value, dict) and list(value) == [spec["key"]], f'expected only the key "{spec["key"]}"')
+        return _check_kind(value[spec["key"]], kind)
+    layout = spec.get("layout")
+    if layout == "yes_no":
+        _need(text in ("yes", "no"), "expected yes or no")
+        return text == "yes"
+    if layout in ("lines", "numbered_lines"):
+        _need(text != "", "empty answer")
+        lines = text.split("\n")
+        if layout == "numbered_lines":
+            items = []
+            for i, line in enumerate(lines, 1):
+                _need(line.startswith(f"{i}. "), "expected numbered lines")
+                items.append(line[len(f"{i}. "):])
+            lines = items
+        _need(all(line and line == line.strip() for line in lines), "empty or padded line")
+        return lines
+    value = _json(text)
+    if layout == "json":
+        return _check_kind(value, kind)
+    if layout in ("box_objects", "group_objects", "text_objects"):
+        key = spec["key"]
+        _need(isinstance(value, list) and all(isinstance(x, dict) and list(x) == [key] for x in value),
+              f'expected a list of objects with only the key "{key}"')
+        return _check_kind([x[key] for x in value], kind)
+    if layout in ("corner_objects", "corner_object"):
+        names = spec["names"]
+        items = value if layout == "corner_objects" else [value]
+        _need(isinstance(items, list) and all(isinstance(x, dict) and list(x) == names for x in items),
+              f"expected objects with the keys {names}")
+        boxes = [[x[n] for n in names] for x in items]
+        return _check_kind(boxes if layout == "corner_objects" else boxes[0], kind)
+    if layout == "box_object":
+        _need(isinstance(value, dict) and list(value) == [spec["key"]], f'expected only the key "{spec["key"]}"')
+        return _check_kind(value[spec["key"]], kind)
+    if layout == "renamed_bbox":
+        _need(not has_key(value, "bbox"), 'used "bbox" instead of the requested key')
+        return rename_key(value, spec["key"], "bbox")
+    raise ParseError(f"unknown layout {layout}")

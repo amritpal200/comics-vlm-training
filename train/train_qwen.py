@@ -274,6 +274,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             video_token_id=self.video_token_id,
             spatial_merge_size=self.spatial_merge_size,
         )
+        self.task_encoder = task_encoder  # RL builds rollout batches with its processor settings
         ds = get_train_dataset(
             self.data_args.data_path,
             batch_size=1,

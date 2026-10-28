@@ -549,10 +549,53 @@ class Data:
         return tokens
 
 @dataclass
+class RL:
+    """RL post-training (post_training/00_RL_GENERAL.md, RA_DAPO.md; rl/trainer.py).
+    Unused by supervised training."""
+    objective: str = "dapo"
+    prompts: str = ""                 # directory from utils/build_rl_prompts.py
+    steps: int = 300                  # RL optimizer steps (SFT guard steps come on top)
+    prompts_per_rank: int = 4         # valid prompt groups per rank per step (after refills)
+    group_size: int = 8
+    temperature: float = 1.0
+    top_p: float = 1.0
+    max_new_tokens: int = 4096
+    # Per-family caps (others: max_new_tokens), e.g. {"counting": 64}.
+    family_max_new_tokens: dict[str, int] = field(default_factory=dict)
+    generation_rows: int = 128        # sequences per generate call (split automatically on OOM)
+    # Per-prompt length cap: min(cap, max(min_length_cap, length_cap_ratio x reference answer
+    # tokens)); 0 disables. Runaway answers stop early instead of holding a whole batch.
+    length_cap_ratio: float = 3.0
+    min_length_cap: int = 64
+    eps_low: float = 0.20
+    eps_high: float = 0.28
+    min_group_std: float = 0.02       # dynamic sampling threshold
+    refill_rounds: int = 4            # extra rollout rounds to refill discarded groups
+    mini_batches: int = 1             # optimizer updates per rollout batch (on-policy: 1)
+    sft_every: int = 10               # one SFT step every N RL steps (forgetting guard; 0 = off)
+    iou_schedule: bool = False        # detection IoU weights (0.6,0.3,0.1) -> (0.2,0.4,0.4)
+    # Cold start (R0.4): families excluded at the start; re-measured every reenable_every steps.
+    exclude_families: list[str] = field(default_factory=list)
+    reenable_every: int = 100
+    reenable_prompts: int = 256
+    min_pass_rate: float = 0.02
+    min_mean_reward: float = 0.05
+    # Format pools: share of prompts in RL formats, raised once their validity is high enough.
+    rl_format_share: float = 0.2
+    rl_format_share_max: float = 0.4
+    rl_format_validity: float = 0.5
+    coordinate_format: str = "integer"
+    seed: int = 1234
+    loss_chunks: int = 128
+    generation_chat_template: str = "assets/chat_template_comic_inference.jinja"
+
+
+@dataclass
 class Config:
     training: Training = field(default_factory=Training)
     model: Model = field(default_factory=Model)
     data: Data = field(default_factory=Data)
     wandb: Wandb = field(default_factory=Wandb)
+    rl: RL = field(default_factory=RL)
 
     config: str = 'configs/local/qwen3_5_2b.toml'

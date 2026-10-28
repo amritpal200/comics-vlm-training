@@ -554,16 +554,17 @@ class TaskSelector:
         return tasks
 
 
-def render_messages(task, page_count, answer_format="json", rng=None, coordinate_format=""):
+def render_messages_with_spec(task, page_count, answer_format="json", rng=None, coordinate_format="",
+                              pool="sft"):
     """Return (messages, format actually used). Only explicit task input enters
     the prompt; hidden annotations never do. ``rng`` picks the format wording/layout
     and, for one page, whether the image gets a "Page 1:" label. ``page_count`` is
     the number of images; ``task["image_labels"]`` overrides the page labels."""
-    from data.comic_formats import render_answer
+    from data.comic_formats import render_answer_with_spec
 
     rng = rng or random.Random(0)
-    instruction, answer, used = render_answer(task["output"], answer_format, rng, task.get("family"),
-                                              coordinate_format)
+    instruction, answer, used, spec = render_answer_with_spec(task["output"], answer_format, rng,
+                                                              task.get("family"), coordinate_format, pool)
     prompt = task["instruction"]
     if task.get("input"):
         prompt += "\nReference data: " + json.dumps(task["input"], ensure_ascii=False, allow_nan=False)
@@ -581,7 +582,13 @@ def render_messages(task, page_count, answer_format="json", rng=None, coordinate
             content.extend([{"type": "text", "text": f"Page {i + 1}:"}, {"type": "image"}])
     content.append({"type": "text", "text": prompt})
     return [{"role": "user", "content": content},
-            {"role": "assistant", "content": [{"type": "text", "text": answer}]}], used
+            {"role": "assistant", "content": [{"type": "text", "text": answer}]}], used, spec
+
+
+def render_messages(task, page_count, answer_format="json", rng=None, coordinate_format=""):
+    """Return (messages, format actually used); see render_messages_with_spec."""
+    messages, used, _ = render_messages_with_spec(task, page_count, answer_format, rng, coordinate_format)
+    return messages, used
 
 
 def messages_for(task, page_count, answer_format="json", rng=None):

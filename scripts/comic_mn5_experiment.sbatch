@@ -37,6 +37,9 @@ echo "val_manifest=$COMIC_VAL_MANIFEST" >> "$OUT/experiment.txt"
 MODEL_DIR="$(sed -n 's/^model_dir *= *"\([^"]*\)".*/\1/p' "$CONFIG")"
 [[ -n "$MODEL_DIR" && -r "$MODEL_DIR/config.json" ]] || { echo "Missing model_dir in $CONFIG: $MODEL_DIR" >&2; exit 1; }
 echo "model_dir=$MODEL_DIR" >> "$OUT/experiment.txt"
+# RL experiments (an [rl] section in the config) run train.train_rl; others train.train_qwen.
+if grep -q '^\[rl\]' "$CONFIG"; then export COMIC_TRAIN_MODULE=train.train_rl; fi
+echo "module=${COMIC_TRAIN_MODULE:-train.train_qwen}" >> "$OUT/experiment.txt"
 # Production launcher (checks, env, val manifest); later options override its defaults.
 exec bash scripts/comic_mn5_production.sbatch \
   --training.model-dir "$MODEL_DIR" \

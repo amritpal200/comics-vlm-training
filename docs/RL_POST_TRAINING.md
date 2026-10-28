@@ -1,0 +1,142 @@
+# RL post-training: implementation status
+
+Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.md`
+(`RB_GSPO.md` and `RC_PERCEPTION_R1.md` are not implemented yet).
+
+| part | status | code |
+|---|---|---|
+| R0.1 generation | done | `rl/generation.py` (transformers Qwen3.5 copy of the policy, synced each step) |
+| R0.2 strict parser | done | `data/comic_formats.py`: `render_answer_with_spec`, `parse_answer` |
+| R0.2 metrics + shared reward | done | `rl/metrics.py`, `rl/rewards.py` |
+| R0.3 prompt set + format pools | done | `rl/prompts.py`, `utils/build_rl_prompts.py`; pools `sft` / `rl` / `heldout` in `comic_formats.POOLS` |
+| R0.4 baseline scoring | done (to run) | `utils/rl_baseline.py` |
+| R0.4 cold start (exclude + re-enable) | done | `rl/trainer.py: reenable_families` |
+| R0.5 loop, SFT guard, dynamic sampling | done | `rl/trainer.py` |
+| RA DAPO objective | done | `rl/dapo.py`, `rl/policy.py` |
+| launch | done | `train/train_rl.py`; `scripts/comic_mn5_experiment.sbatch` picks it for configs with `[rl]` |
+| config | done | `configs/mn5/experiments/ra_dapo.toml` |
+
+## How a step works (`rl/trainer.py`)
+
+1. **Sync:** the policy is copied into the generation model (0.02 s).
+2. **Rollouts:** each rank draws `prompts_per_rank` prompts, skipping excluded families. With probability
+   `rl_format_share`, a prompt gets an `rl`-pool format; the share goes from 20% to 40% once those formats
+   are ≥ 50% valid. The rank samples 8 rollouts per prompt (temperature 1.0, top_p 1.0, seeded) and scores
+   them with the shared reward. Truncated rollouts score 0.
+3. **Dynamic sampling:** groups with reward std < 0.02 are dropped and refilled (up to `refill_rounds`).
+4. **Old log-probs:** computed with the training policy on the exact sampled token ids. The prompt comes
+   from the processor (images expanded), followed by the response ids.
+5. **DAPO update:** advantages are group-relative. Clipping uses [1−0.20, 1+0.28] with the PPO min. The
+   loss is token-level, divided by the global response-token count. Gradients are clipped at 1.0.
+   Micro-batch counts are equalized over ranks with zero-loss padding batches.
+6. **Schedule:** every 10 RL steps one SFT step (data-v2 pipeline, same lr). Every 100 steps the excluded
+   families are re-measured. Teacher-forced validation and checkpoints run every 100 steps.
+
+## Decisions and deviations
+
+- **Generation:** transformers instead of our model. Our model code has no KV or recurrent cache, so
+  writing one would take days. The weight keys match our state-dict adapter exactly (617 tensors, tied
+  `lm_head`).
+- **Old log-probs:** recomputed with the training model, not taken from the generator (as verl does).
+  Measured on real rollouts, the two implementations differ by 0.013 nats per token on average (max 0.4,
+  bf16 kernels). The generator's numbers would put that noise into the ratio. With recomputation the
+  on-policy ratio is exactly 1.
+- **Clipping needs more than one update per batch.** With `mini_batches = 1` (as in the plan) every ratio
+  is 1, so clip-higher never acts and the update equals the plain policy gradient. DAPO's clipping matters
+  only with several updates per rollout batch (the DAPO paper uses mini-batches). Consider
+  `mini_batches = 2–4` for both RA and RB.
+- **Rewards:** listed in `rl/rewards.py`. Selection/navigation box answers count as correct at IoU ≥ 0.5.
+  Identity grouping answers use pair F1. Rewards are computed inline per rank (≤ 4 ms each; no process
+  pool needed).
+- **Prompt set:** group shares match the plan within ±2 points. Multi-page items are about 4%, not 20%,
+  because only counting, OCR and selection have multi-page families. Forcing 20% would push those groups
+  far above their targets. Text tasks with empty answers are skipped.
+- **Format pools:** `rl` and `heldout` use key names and corner names SFT never used (e.g. `rect`,
+  `left/top/right/bottom` / `location`, `x_min/...`). The instruction wording is shared.
+- **Not yet implemented:**
+  - RL resume (start a new run instead);
+  - the optional curriculum;
+  - the per-step logs of predicted vs target box count, duplicate boxes and empty retrieval answers;
+  - RB (GSPO) and RC (Perception-R1).
+
+## Measured
+
+- **Generation** on a shared, busy L40S: 460 tok/s at 32 sequences, 7.7 GB peak.
+- **Real rollouts** from step 2393:
+  - detection reward 0.24–0.41, counting 1.0, speaker pairs 0.75–1.0;
+  - graph_speaker 0 (never trained: the cold start excludes it until SFT steps teach it).
+- **Prompt materialization:** 38 ms per item. Reference answers score 1 on 599/600 real items; the one
+  failure was an empty transcription, now skipped.
+
+## Tests
+
+- `models/tests/test_rl_rewards.py` (13 tests): parser round trips and rewards.
+- `models/tests/test_rl_dapo.py` (9 tests), covering the list in RA_DAPO.md:
+  - asymmetric clipping bounds;
+  - token-level aggregation;
+  - masks;
+  - refill keeps the batch size;
+  - identical policies give the plain policy gradient;
+  - chunked backward equals the direct loss;
+  - prompt build + materialize on the synthetic TARs.
+- Full suite: 272 passed; the 16 baseline failures are unchanged.
+
+## Run order
+
+1. **Prompt set (CPU):**
+   `utils/build_rl_prompts.py --count 300000` for training, plus a small `--split val` set for
+   checkpoint selection.
+2. **Baseline (GPU):** `utils/rl_baseline.py` on step 2393. Put its `exclude_families` into
+   `ra_dapo.toml`.
+3. **Copy to MN5:** the step-2393 HF model and the prompt set.
+4. **Smoke test:** 1 node, 50 steps (`--rl.steps 50`, `--training.save-steps 50`).
+5. **Full run:** 4 nodes, 300 steps.
+
+## GPU utilization (MN5)
+
+Generation dominates an RL step, so utilization comes from large, well-packed generate calls and
+from never letting the GPU wait for the CPU:
+
+- **Prefetch:** a background thread prepares the next prompts (TAR reads, image decoding, resizing,
+  rendering) while the GPU generates and trains (`rl/trainer.py: _prefetch_loop`).
+- **One large generate call per step:** the first round asks for `need / (1 − discard rate)` prompts
+  (running estimate), so refill rounds are rare. Each extra round would be a smaller call that also
+  makes ranks wait for each other.
+- **Large batches:** `prompts_per_rank = 8` × 8 rollouts ≈ 90 sequences per call (`generation_rows`
+  up to 256). Prompts are sorted by length cap and expected answer length to reduce padding.
+- **Memory:** the generation KV cache is freed before the training passes.
+- **Same budget as the plan:** 150 rollout batches × 128 prompts × 2 updates = 300 optimizer updates
+  and 19.2k prompts.
+- **Logged per step:**
+  - `rl/time/{prompts,generate,rewards,logprobs,update}`;
+  - `rl/rollout_tokens_per_s_per_gpu`;
+  - `rl/memory_{generation,training}_gb` (worst rank);
+  - `rl/discard_rate_estimate`, `rl/micro_batches_per_rank`.
+
+  The smoke test shows from these where time goes.
+
+**Next levers after the smoke test:**
+
+1. **Fast GatedDeltaNet kernels for generation.** transformers uses `flash-linear-attention` (`fla`)
+   when it is installed; otherwise it runs plain PyTorch. Install `flash-linear-attention==0.6.0` and
+   `fla-core==0.6.0` (Triton, no compilation) into the MN5 environment as offline wheels. Not done:
+   installing packages needs the user's go-ahead.
+2. **Per-family length caps** (`rl.family_max_new_tokens`) from the baseline's
+   `p95_response_tokens` / `max_response_tokens`. One 4,096-token answer holds a whole generate
+   batch.
+3. **Raise `prompts_per_rank`** if `rl/memory_generation_gb` leaves room and the generation time
+   per token keeps falling with batch size.
+
+### Measured 2026-10-28 (local RTX PRO 6000, shared with the baseline run)
+
+- **fla kernels (overlay, opt-in via `COMIC_EXTRA_PYTHONPATH`): same results, little speed.**
+  - Greedy answers differ only by bf16 rounding (box coordinates ±1–3); the reward is equal on 23 of
+    the 24 differing answers; mean reward 0.608 vs 0.613.
+  - Speed-up only 1.09×: the GatedDeltaNet math is not the bottleneck.
+- **The bottleneck was answer length spread inside a batch:** median 36 tokens, p90 506, max 1,024
+  (cap). A call runs until its longest answer ends, so only 15% of decode steps were useful.
+- **Fixes:**
+  - **Length buckets:** a generate call now holds one length bucket (powers of two).
+  - **Per-prompt caps:** `min(cap, max(64, 3 × reference answer tokens))`.
+  - **OOM split:** a call that runs out of memory is split in half.
+  - `generation_rows` 256 → 128: 256 rows ran out of memory during image prefill on the shared GPU.
