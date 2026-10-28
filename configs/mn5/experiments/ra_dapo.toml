@@ -5,6 +5,7 @@
 # Baseline: run 1 step 2393 (all RL tracks start from it, as required by 00_RL_GENERAL.md).
 # Changes: online RL with the shared reward; LLM + projector trained, ViT frozen; lr 1e-6,
 #   warmup 10; one SFT step every 10 RL steps on the data-v2 pipeline (integer coordinates).
+# 2026-10-28: reuse factor 2 -> 4 for RA and RB (75 rollout batches, 300 updates).
 # Frozen copy: edit a new config for new work, not this file.
 [model]
 model_name = "Qwen/Qwen3.5-2B"
@@ -18,10 +19,10 @@ model_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/models/comic-qwen3.5-2b-3
 output_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/training_runs/qwen3_5_2b_full_pass"
 chat_template = "assets/chat_template_sft.jinja"
 random_init = false
-total_steps = 330 # scheduler length: 150 rollout batches x 2 updates + 30 SFT guard steps
+total_steps = 330 # scheduler length: 75 rollout batches x 4 updates + 25 SFT guard steps (+5 margin)
 until_data_exhausted = false # tail of ranks dropping out hurt job 47903474; use data_passes
 data_passes = 0 # RL stops after rl.steps
-save_steps = 50 # rollout batches (= 100 optimizer updates)
+save_steps = 25 # rollout batches (= 100 optimizer updates)
 extra_save_steps = []
 checkpoint_keep_last = 3
 save_best_checkpoint = true
@@ -103,7 +104,7 @@ comic_max_image_size = 960
 comic_log_every = 100
 # Full fixed validation at steps 25, 50, 75, 100, then every 100 steps, and at the end
 # of the pass (~179 s each on 32 GPUs).
-val_every = 50 # rollout batches (= 100 optimizer updates)
+val_every = 25 # rollout batches (= 100 optimizer updates)
 val_early_every = 0
 val_early_until = 0
 val_batches = 8 # ignored when comic_val_manifest is set
@@ -145,8 +146,8 @@ log_topk = false
 objective = "dapo"
 prompts = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/rl_prompts/v1"
 # Sized for GPU utilization: 8 prompts/rank -> ~90 sequences per generate call (4 gave ~40).
-# 150 rollout batches x 128 prompts x 2 updates = the plan's 300 updates and 19.2k prompts.
-steps = 150 # rollout batches
+# 75 rollout batches x 128 prompts x 4 updates = the plan's 300 updates (9.6k prompts).
+steps = 75 # rollout batches x 4 updates = 300 optimizer updates (plan)
 prompts_per_rank = 8 # 4 nodes x 4 GPUs -> 128 prompts x 8 rollouts per rollout batch
 group_size = 8
 temperature = 1.0
@@ -159,15 +160,15 @@ eps_low = 0.20
 eps_high = 0.28
 min_group_std = 0.02
 refill_rounds = 4
-mini_batches = 2 # 2 updates per rollout batch (clip-higher only acts with > 1); RB must use the same
-sft_every = 5 # rollout batches = one SFT step every 10 optimizer updates
+mini_batches = 4 # reuse factor: 4 optimizer steps per rollout batch (clipping only acts off-policy); same as rb_gspo
+sft_every = 3 # rollout batches = one SFT step every 12 optimizer updates
 iou_schedule = false
 # Baseline of step 2393 (utils/rl_baseline.py, sft pool): graph_groups pass 0.003 / mean 0.013,
 # graph_speaker 0.000 / 0.001 (never trained); graph_tail is the same untrained answer form.
 # All other families measured are far above the thresholds (pass 0.27-1.0). Re-checked every
 # reenable_every rollout batches; each graph family enters once it passes.
 exclude_families = ["graph_groups", "graph_speaker", "graph_tail"]
-reenable_every = 50 # rollout batches
+reenable_every = 25 # rollout batches (= 100 optimizer updates)
 reenable_prompts = 256
 min_pass_rate = 0.02
 min_mean_reward = 0.05

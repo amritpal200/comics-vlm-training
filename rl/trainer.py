@@ -35,7 +35,7 @@ class RLTrainer(Trainer):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.rl = cfg.rl
-        if self.rl.objective != "dapo":
+        if self.rl.objective not in ("dapo", "gspo"):
             raise ValueError(f"Unknown RL objective: {self.rl.objective}")
         if self.training_args.data_parallel != "ddp" or self.training_args.tp_size != 1:
             raise ValueError("RL needs data_parallel='ddp' and tp_size=1")
@@ -206,13 +206,19 @@ class RLTrainer(Trainer):
             grid = inputs.get("image_grid_thw")
             pixels = inputs.get("pixel_values")
             advantages, _ = group_advantages([rewards])
-            for rollout, advantage in zip(rollouts, advantages[0].tolist()):
+            for rollout, advantage, value in zip(rollouts, advantages[0].tolist(), rewards):
                 sample = rl_sample(prompt_ids, rollout.response_ids, pixels, grid, advantage=advantage,
                                    image_token_id=self.image_token_id, video_token_id=self.video_token_id,
                                    spatial_merge_size=self.spatial_merge_size)
-                sample["family"] = prompt["family"]
+                sample["family"], sample["reward"] = prompt["family"], value
                 samples.append(sample)
         return samples
+
+    def _parts(self, groups):
+        """Mini-batches split by prompt group (round robin), so every part holds whole groups
+        and none is empty while groups remain."""
+        parts = [groups[i::self.rl.mini_batches] for i in range(self.rl.mini_batches)]
+        return [part for part in parts if part] or [[]]
 
     def _to_device(self, batch):
         out = {}
@@ -234,6 +240,8 @@ class RLTrainer(Trainer):
             padding = dict(template)
             padding["labels"] = torch.full_like(template["labels"], -100)
             padding["advantage"] = torch.zeros_like(template["advantage"])
+            if "seq_id" in template:
+                padding["seq_id"] = torch.full_like(template["seq_id"], -1)
             padding["documents"] = []
             batches.append(padding)
         return batches
@@ -252,7 +260,7 @@ class RLTrainer(Trainer):
     # ---- one RL step ---------------------------------------------------------------------
 
     def rl_step(self, optimizer, scheduler):
-        from rl.policy import dapo_backward, token_logprobs
+        from rl.policy import dapo_backward, gspo_backward, token_logprobs
         from train.utils import clip_grad_norm_mixed
         start = time.perf_counter()
         stats = defaultdict(float)
@@ -264,11 +272,23 @@ class RLTrainer(Trainer):
         torch.cuda.empty_cache()  # release the generation KV cache before the training passes
         torch.cuda.reset_peak_memory_stats(self.device)
         t = time.perf_counter()
-        samples = self._samples(groups)
-        batches = [self._to_device(b) for b in self._micro_batches(samples)]
+        from rl.gspo import length_bucket
+        for prompt, rollouts, rewards in groups:   # reward by answer length (stability question of RB)
+            for rollout, value in zip(rollouts, rewards):
+                bucket = length_bucket(len(rollout.response_ids))
+                stats[f"length_reward_sum/{bucket}"] += value
+                stats[f"length_n/{bucket}"] += 1
+        # Every rank must run the same number of mini-batches: the count is agreed globally.
+        parts = self._parts(groups)
+        n_parts = torch.tensor(len(parts), device=self.device)
+        torch.distributed.all_reduce(n_parts, op=torch.distributed.ReduceOp.MAX)
+        parts += [[] for _ in range(int(n_parts) - len(parts))]
+        part_batches = [[self._to_device(b) for b in self._micro_batches(self._samples(part))] for part in parts]
         special = {"image_id": self.image_token_id}
         entropy_sum, entropy_n = defaultdict(float), defaultdict(float)
-        for batch in batches:   # old log-probs: the policy that generated, on the sampled tokens
+        for batch in (b for batches in part_batches for b in batches):
+            # Old log-probs: the policy that generated, on the sampled tokens, computed ONCE before
+            # any update and reused unchanged by every mini-batch (off-policy reuse).
             logp, entropy = token_logprobs(self.model, batch, special_tokens=special,
                                            parallel_dims=self.parallel_dims, chunks=self.rl.loss_chunks)
             batch["old_logp"] = logp
@@ -280,20 +300,26 @@ class RLTrainer(Trainer):
                 entropy_n[doc["family"]] += float(keep.sum())
         stats["time/logprobs"] += time.perf_counter() - t
         t = time.perf_counter()
-        parts = [batches[i::self.rl.mini_batches] for i in range(self.rl.mini_batches)]
         sums = defaultdict(float)
-        loss_total = 0.0
-        for part in parts:
-            tokens = torch.tensor(float(sum(int((b["labels"] != -100).sum()) for b in part)), device=self.device)
-            torch.distributed.all_reduce(tokens)
-            denom = tokens.clamp(min=1.0)
-            for batch in part:
-                loss, part_sums = dapo_backward(self.model, batch, denom=denom, eps_low=self.rl.eps_low,
-                                                eps_high=self.rl.eps_high, special_tokens=special,
-                                                parallel_dims=self.parallel_dims, chunks=self.rl.loss_chunks)
+        loss_total, gn = 0.0, torch.zeros((), device=self.device)
+        for lag, batches in enumerate(part_batches):
+            if self.rl.objective == "gspo":   # one term per response, averaged over responses
+                count = float(sum(len(b["documents"]) for b in batches))
+            else:                              # DAPO: token-level, over all response tokens
+                count = float(sum(int((b["labels"] != -100).sum()) for b in batches))
+            denom = torch.tensor(count, device=self.device)
+            torch.distributed.all_reduce(denom)
+            denom = denom.clamp(min=1.0)
+            for batch in batches:
+                backward = gspo_backward if self.rl.objective == "gspo" else dapo_backward
+                loss, part_sums = backward(self.model, batch, denom=denom, eps_low=self.rl.eps_low,
+                                           eps_high=self.rl.eps_high, special_tokens=special,
+                                           parallel_dims=self.parallel_dims, chunks=self.rl.loss_chunks)
                 loss_total += float(loss)
                 for k, v in part_sums.items():
                     sums[k] += float(v)
+                    if self.rl.objective == "gspo" and k in ("seqs", "seq_clip_low", "seq_clip_high", "seq_log_ratio_sum"):
+                        sums[f"lag{lag}/{k}"] += float(v)   # policy lag: index within the rollout batch
             params = [p for p in self.model.parameters() if p.grad is not None]
             grad_norm = clip_grad_norm_mixed(params, self.training_args.max_grad_norm)
             gn = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
@@ -302,6 +328,7 @@ class RLTrainer(Trainer):
             optimizer.zero_grad()
             scheduler.step()
             self.global_step += 1
+        batches = [b for bs in part_batches for b in bs]
         stats["time/update"] += time.perf_counter() - t
         stats["max/memory_training_gb"] = torch.cuda.max_memory_allocated(self.device) / 2 ** 30
         stats["micro_batches"] += len(batches)
@@ -359,6 +386,27 @@ class RLTrainer(Trainer):
                     "rl/ratio_std": math.sqrt(max(0.0, total["policy/ratio_sq_sum"] / tokens
                                                   - (total["policy/ratio_sum"] / tokens) ** 2)),
                     "rl/loss": total["loss_sum"]})
+        if total.get("policy/seqs"):
+            seqs = total["policy/seqs"]
+            mean = total["policy/seq_log_ratio_sum"] / seqs
+            log.update({"rl/seq_log_ratio_mean": mean,
+                        "rl/seq_log_ratio_std": math.sqrt(max(0.0, total["policy/seq_log_ratio_sq_sum"] / seqs - mean ** 2)),
+                        "rl/seq_clip_low_fraction": total["policy/seq_clip_low"] / seqs,
+                        "rl/seq_clip_high_fraction": total["policy/seq_clip_high"] / seqs,
+                        "rl/kl_to_rollout_policy": total["policy/kl_sum"] / max(1.0, total["policy/kl_tokens"])})
+        for key in list(total):
+            kind, _, name = key.partition("/")
+            if kind == "policy" and name.startswith("lag") and name.endswith("/seqs"):
+                lag = name.split("/")[0]
+                n = max(1.0, total[key])
+                log[f"rl/{lag}/seq_clip_fraction"] = (total[f"policy/{lag}/seq_clip_low"] + total[f"policy/{lag}/seq_clip_high"]) / n
+                log[f"rl/{lag}/seq_log_ratio_mean"] = total[f"policy/{lag}/seq_log_ratio_sum"] / n
+            elif kind == "policy" and name.startswith("bucket_n/"):
+                bucket = name.split("/")[1]
+                log[f"rl/length/{bucket}/clip_fraction"] = total[f"policy/bucket_clip/{bucket}"] / max(1.0, total[key])
+            elif kind == "length_reward_sum":
+                log[f"rl/length/{name}/reward"] = total[key] / max(1.0, total[f"length_n/{name}"])
+                log[f"rl/length/{name}/share"] = total[f"length_n/{name}"] / max(1.0, total["responses"])
         for key in list(total):
             kind, _, name = key.partition("/")
             if kind == "reward_sum":

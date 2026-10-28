@@ -1,0 +1,182 @@
+# Experiment rb_gspo
+# Question: does a sequence-level importance ratio (one ratio and one clip decision per
+#   response, GSPO) give more stable RL for long box and link answers than DAPO's per-token
+#   ratio? (post_training/RB_GSPO.md). Main read-out: reward and clip fraction by answer
+#   length (rl/length/{lt200,200_800,gt800}/*).
+# Baseline: ra_dapo. Same start (run 1 step 2393), reward, prompts, task mix, group size,
+#   frozen ViT, dynamic sampling, SFT guard, validation and budget.
+# Changes: rl.objective = "gspo"; eps 3e-4 / 4e-4 (sequence ratio); loss averaged over
+#   responses. Reuse factor 4 optimizer steps per rollout batch (plan), the same as
+#   ra_dapo, so the comparison is fair at equal rollout tokens.
+# 2026-10-28: reuse factor 2 -> 4 for RA and RB (75 rollout batches, 300 updates).
+# Frozen copy: edit a new config for new work, not this file.
+[model]
+model_name = "Qwen/Qwen3.5-2B"
+use_model_dir_config = true
+train_llm = true
+train_mlp = true
+train_vit = false # RL: vision encoder frozen
+
+[training]
+model_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/models/comic-qwen3.5-2b-3pass-step2393" # run 1 step 2393 (HF export)
+output_dir = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/training_runs/qwen3_5_2b_full_pass"
+chat_template = "assets/chat_template_sft.jinja"
+random_init = false
+total_steps = 330 # scheduler length: 75 rollout batches x 4 updates + 25 SFT guard steps (+5 margin)
+until_data_exhausted = false # tail of ranks dropping out hurt job 47903474; use data_passes
+data_passes = 0 # RL stops after rl.steps
+save_steps = 25 # rollout batches (= 100 optimizer updates)
+extra_save_steps = []
+checkpoint_keep_last = 3
+save_best_checkpoint = true
+best_checkpoint_metric = "val/macro_family_loss"
+warmup_steps = 10
+scheduler_type = "wsd"
+wsd_decay_steps = 0
+wsd_decay_ratio = 0.0 # step-based decay off: the pass length in steps is unknown
+progress_decay_ratio = 0.0 # constant lr after warmup
+min_lr_ratio = 0.1 # LR ends at 10% of peak
+lr_llm = 1e-6
+lr_mlp = 1e-6
+lr_vit = 0.0 # frozen
+tp_size = 1
+data_parallel = "ddp"
+reshard_after_forward = "always"
+selective_ac_freq = 1
+compile = false
+precompile = false
+loss_normalization = "sqrt" # example weight sqrt(answer tokens): "example" lost box recall in the 3-pass run (train/config.py)
+loss_chunks = 128 # smaller logits chunks; GPUs were at the memory limit
+tpi_multiplier = 1.0
+adamw_impl = "foreach_sr"
+master_dtype = "bfloat16"
+grad_reduce_dtype = "float32"
+deterministic = false
+
+[data]
+data_path = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/combined_mangasDatasets/energon_metadataset.yaml"
+comic_root = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/combined_mangasDatasets"
+comic_catalog = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/task_catalog/task_catalog_v1.json"
+# Final processed length, with headroom above the 28,672-token task buckets.
+seq_len = 30720
+tokens_per_microbatch = 61440
+num_workers = 2
+seed = 42
+shuffle_buffer_size = 0
+packing_buffer_size = 128 # batches were ~44% full with 32
+# Comic loader disables subdivision into shuffled page sequences.
+repeat = true # ranks that finish early continue; data_passes decides the stop
+save_dataloader_state = true
+restore_dataloader_state = true
+comic_single_page_probability = 0.70
+comic_double_page_probability = 0.15
+comic_triple_page_probability = 0.10
+comic_quadruple_page_probability = 0.05
+# Identity balancing and load-time variants (docs/COMIC_TRAINING.md).
+comic_identity_balance = true
+comic_identity_pair_share = 0.5
+comic_identity_positive_share = 0.5
+comic_identity_crop_probability = 0.33
+comic_extra_marked_probability = 0.0 # no extra drawn references
+comic_multi_detection_probability = 0.3
+comic_paraphrases = "assets/comic_question_paraphrases.json"
+comic_paraphrase_probability = 0.5
+comic_relation_pairs_probability = 0.3
+# ---- data v2 (docs/COMIC_DATA_V2.md) ----
+comic_drawn_references = false # no drawn-reference tasks (fewer task types)
+comic_chain_probability = 0.15
+comic_hierarchical_sampling = true
+comic_group_weights_file = "assets/comic_group_weights.json"
+comic_density_multiplier = true
+comic_count_with_boxes_probability = 0.3
+comic_graph_relations_probability = 0.3
+# Small validation-driven reweighting of task families (data/comic_adaptive.py).
+# Off by default; enable explicitly with --data.comic-adaptive-family-weights
+# (or set true here). Run 2 (job 48041409) used it.
+comic_adaptive_family_weights = false
+comic_adaptive_start_step = 100
+comic_adaptive_rate = 0.5
+comic_adaptive_max_step = 0.1 # at most +-10% per validation
+comic_adaptive_max_ratio = 1.5 # within x0.67-x1.5 of the configured weight
+comic_answer_format = "mixed"
+comic_coordinate_format = "integer" # box coordinates rounded (~30% fewer tokens per box)
+comic_sparse_page_panels = 2 # <= 2 panels: no detection, captions x2
+comic_sparse_caption_boost = 2.0
+comic_metrics_interval = 10
+comic_max_image_size = 960
+comic_log_every = 100
+# Full fixed validation at steps 25, 50, 75, 100, then every 100 steps, and at the end
+# of the pass (~179 s each on 32 GPUs).
+val_every = 25 # rollout batches (= 100 optimizer updates)
+val_early_every = 0
+val_early_until = 0
+val_batches = 8 # ignored when comic_val_manifest is set
+comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v3_int_4640.json" # integer coordinates, 29 trained families
+val_seed = 1234
+
+[data.comic_context_weights]
+4096 = 0.10
+8192 = 0.45
+12288 = 0.25
+20480 = 0.10
+28672 = 0.10
+
+[data.comic_turns_weights]
+1 = 0.25
+2 = 0.25
+4 = 0.30
+6 = 0.20
+
+[data.comic_format_weights]
+normal = 1.0
+list = 1.0
+dictionary = 1.0
+structured = 1.0
+
+[data.comic_family_weights]
+panel_masked_caption = 0.0
+sequence_panel_masked_caption = 0.0
+sequence_masked_caption = 0.0
+# Masked captions removed (weight 0). Other shares come from hierarchical sampling.
+
+[wandb]
+project_name = "comic-vlm-rl"
+run_name = "rb_gspo" # launcher appends the job id
+entity_name = ""
+log_topk = false
+
+[rl]
+objective = "gspo"
+prompts = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/rl_prompts/v1"
+# Sized for GPU utilization: 8 prompts/rank -> ~90 sequences per generate call (4 gave ~40).
+# 75 rollout batches x 128 prompts x 4 updates = the plan's 300 updates (9.6k prompts).
+steps = 75 # rollout batches x 4 updates = 300 optimizer updates (plan)
+prompts_per_rank = 8 # 4 nodes x 4 GPUs -> 128 prompts x 8 rollouts per rollout batch
+group_size = 8
+temperature = 1.0
+top_p = 1.0
+max_new_tokens = 4096
+generation_rows = 128 # sequences per generate call (split in half automatically on OOM)
+length_cap_ratio = 3.0 # cap = max(64, 3 x reference answer tokens): runaway answers stop early
+min_length_cap = 64
+eps_low = 3e-4 # sequence-level ratio (GSPO paper range), not DAPO's 0.2
+eps_high = 4e-4
+min_group_std = 0.02
+refill_rounds = 4
+mini_batches = 4 # reuse factor: 4 optimizer steps per rollout batch (plan), same as ra_dapo
+sft_every = 3 # rollout batches = one SFT step every 12 optimizer updates
+iou_schedule = false
+# Baseline of step 2393 (utils/rl_baseline.py, sft pool): graph_groups pass 0.003 / mean 0.013,
+# graph_speaker 0.000 / 0.001 (never trained); graph_tail is the same untrained answer form.
+# All other families measured are far above the thresholds (pass 0.27-1.0). Re-checked every
+# reenable_every rollout batches; each graph family enters once it passes.
+exclude_families = ["graph_groups", "graph_speaker", "graph_tail"]
+reenable_every = 25 # rollout batches (= 100 optimizer updates)
+reenable_prompts = 256
+min_pass_rate = 0.02
+min_mean_reward = 0.05
+rl_format_share = 0.2
+rl_format_share_max = 0.4
+rl_format_validity = 0.5
+coordinate_format = "integer"
+seed = 1234

@@ -1,7 +1,7 @@
 # RL post-training: implementation status
 
-Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.md`
-(`RB_GSPO.md` and `RC_PERCEPTION_R1.md` are not implemented yet).
+Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` and `RB_GSPO.md`
+(`RC_PERCEPTION_R1.md` is not implemented yet).
 
 | part | status | code |
 |---|---|---|
@@ -12,9 +12,10 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.m
 | R0.4 baseline scoring | done (to run) | `utils/rl_baseline.py` |
 | R0.4 cold start (exclude + re-enable) | done | `rl/trainer.py: reenable_families` |
 | R0.5 loop, SFT guard, dynamic sampling | done | `rl/trainer.py` |
-| RA DAPO objective | done | `rl/dapo.py`, `rl/policy.py` |
+| RA DAPO objective | done | `rl/dapo.py`, `rl/policy.py: dapo_backward` |
+| RB GSPO objective | done | `rl/gspo.py`, `rl/policy.py: gspo_backward`; `rl.objective = "gspo"` |
 | launch | done | `train/train_rl.py`; `scripts/comic_mn5_experiment.sbatch` picks it for configs with `[rl]` |
-| config | done | `configs/mn5/experiments/ra_dapo.toml` |
+| config | done | `configs/mn5/experiments/ra_dapo.toml`, `rb_gspo.toml` |
 
 ## How a step works (`rl/trainer.py`)
 
@@ -24,12 +25,17 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.m
    are ≥ 50% valid. The rank samples 8 rollouts per prompt (temperature 1.0, top_p 1.0, seeded) and scores
    them with the shared reward. Truncated rollouts score 0.
 3. **Dynamic sampling:** groups with reward std < 0.02 are dropped and refilled (up to `refill_rounds`).
-4. **Old log-probs:** computed with the training policy on the exact sampled token ids. The prompt comes
+4. **Mini-batches and old log-probs:** the rollout batch is split into `mini_batches` parts by prompt
+   group (round robin, whole groups). Old log-probs are computed for all parts with the training policy
+   on the exact sampled token ids, **before any update**, and every part reuses them. The prompt comes
    from the processor (images expanded), followed by the response ids.
 5. **DAPO update:** advantages are group-relative. Clipping uses [1−0.20, 1+0.28] with the PPO min. The
    loss is token-level, divided by the global response-token count. Gradients are clipped at 1.0.
-   Micro-batch counts are equalized over ranks with zero-loss padding batches.
-6. **Schedule:** every 10 RL steps one SFT step (data-v2 pipeline, same lr). Every 100 steps the excluded
+   Micro-batch counts are equalized over ranks with zero-loss padding batches. One optimizer step per part.
+   **GSPO** (`objective = "gspo"`) instead uses one length-normalized ratio per response,
+   `s_i = exp(mean_t(log π − log π_old))`, clipped to [1 − 3e-4, 1 + 4e-4], loss averaged over the
+   global number of responses in the part.
+6. **Schedule:** every 3 rollout batches (12 optimizer updates) one SFT step (data-v2 pipeline, same lr). Every 100 steps the excluded
    families are re-measured. Teacher-forced validation and checkpoints run every 100 steps.
 
 ## Decisions and deviations
@@ -43,8 +49,8 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.m
   on-policy ratio is exactly 1.
 - **Clipping needs more than one update per batch.** With `mini_batches = 1` (as in the plan) every ratio
   is 1, so clip-higher never acts and the update equals the plain policy gradient. DAPO's clipping matters
-  only with several updates per rollout batch (the DAPO paper uses mini-batches). Consider
-  `mini_batches = 2–4` for both RA and RB.
+  only with several updates per rollout batch (the DAPO paper uses mini-batches). RA and RB
+  both use `mini_batches = 4`.
 - **Rewards:** listed in `rl/rewards.py`. Selection/navigation box answers count as correct at IoU ≥ 0.5.
   Identity grouping answers use pair F1. Rewards are computed inline per rank (≤ 4 ms each; no process
   pool needed).
@@ -57,7 +63,25 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.m
   - RL resume (start a new run instead);
   - the optional curriculum;
   - the per-step logs of predicted vs target box count, duplicate boxes and empty retrieval answers;
-  - RB (GSPO) and RC (Perception-R1).
+  - RC (Perception-R1).
+
+## RB GSPO
+
+- **Gradient:** the ratio couples all tokens of a response, but the loss is computed in chunks. So
+  `gspo_backward` runs two passes: (1) no-grad log-probs give each response's `s_i` and clip decision;
+  (2) the chunked backward of `Σ_t w_t log π_t` with fixed weights `w_t = −A_i s_i / (|y_i| N)` (0 for a
+  clipped response). This is exactly the gradient of the GSPO loss (tested against autograd through
+  `s_i`). Cost: one extra forward per micro-batch compared with DAPO.
+- **Reuse factor:** 4 optimizer steps per rollout batch (as the plan suggests), the same in ra_dapo, so
+  RA and RB stay comparable at equal rollout tokens and GPU hours. Mini-batch 1 is on-policy (`s_i = 1`,
+  no clipping); mini-batches 2–4 are 1–3 updates off-policy. With 2, only half the updates could differ
+  between the objectives, and at lr 1e-6 clipping would rarely act.
+- **Logs** (`rl/…`): `seq_log_ratio_mean/std`, `seq_clip_low/high_fraction`, `lag{0..3}/seq_clip_fraction`
+  and `lag{k}/seq_log_ratio_mean` (policy lag), `kl_to_rollout_policy` (k3 estimate, diagnostic only),
+  `entropy/*`, and the main read-out `length/{lt200,200_800,gt800}/{reward,share,clip_fraction}`.
+  The length reward and share are logged for RA too, so both tracks can be compared.
+- **Watch in the smoke test:** if `seq_clip_*_fraction` is near 0, the 3e-4/4e-4 band is too wide for
+  lr 1e-6; if it is near 1 (most responses get no gradient), it is too tight.
 
 ## Measured
 
@@ -79,7 +103,13 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0) and `RA_DAPO.m
   - identical policies give the plain policy gradient;
   - chunked backward equals the direct loss;
   - prompt build + materialize on the synthetic TARs.
-- Full suite: 272 passed; the 16 baseline failures are unchanged.
+- `models/tests/test_rl_gspo.py` (7 tests), covering the list in RB_GSPO.md:
+  - identical policies: `s_i = 1`, plain sequence-level policy gradient;
+  - fixed-weight gradient equals autograd through `s_i` (also with clipped responses);
+  - length normalization; clip bounds for positive and negative advantages;
+  - `gspo_backward` on a tiny model equals the direct loss;
+  - old log-probs computed once before the first update and reused by mini-batch 2.
+- Full suite: 280 passed; the 16 baseline failures are unchanged.
 
 ## Run order
 
@@ -105,8 +135,8 @@ from never letting the GPU wait for the CPU:
 - **Large batches:** `prompts_per_rank = 8` × 8 rollouts ≈ 90 sequences per call (`generation_rows`
   up to 256). Prompts are sorted by length cap and expected answer length to reduce padding.
 - **Memory:** the generation KV cache is freed before the training passes.
-- **Same budget as the plan:** 150 rollout batches × 128 prompts × 2 updates = 300 optimizer updates
-  and 19.2k prompts.
+- **Same budget as the plan:** 75 rollout batches × 128 prompts × 4 updates = 300 optimizer updates
+  and 9.6k prompts (both RA and RB).
 - **Logged per step:**
   - `rl/time/{prompts,generate,rewards,logprobs,update}`;
   - `rl/rollout_tokens_per_s_per_gpu`;
