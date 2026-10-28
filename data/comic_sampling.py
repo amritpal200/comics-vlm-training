@@ -93,6 +93,21 @@ def object_count(document):
     return sum(len(magi.get(key) or []) for key in ("characters", "texts", "tails"))
 
 
+CAPTION_FAMILIES = ("captioning", "caption_localization", "caption_selection")
+SPARSE_EXCLUDED = ("detection",)
+
+
+def panel_count(document):
+    magi = document.get("magi3")
+    return len(magi.get("panels") or []) if isinstance(magi, dict) else None
+
+
+def is_sparse(document, max_panels):
+    """A page with at most max_panels panels (0 disables the rule; unknown counts are not sparse)."""
+    n = panel_count(document)
+    return bool(max_panels) and n is not None and n <= max_panels
+
+
 def density_multiplier(document):
     n = object_count(document)
     if n is None:

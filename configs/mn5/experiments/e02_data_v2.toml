@@ -95,6 +95,9 @@ comic_adaptive_rate = 0.5
 comic_adaptive_max_step = 0.1 # at most +-10% per validation
 comic_adaptive_max_ratio = 1.5 # within x0.67-x1.5 of the configured weight
 comic_answer_format = "mixed"
+comic_coordinate_format = "integer" # box coordinates rounded (~30% fewer tokens per box)
+comic_sparse_page_panels = 2 # <= 2 panels: no detection, captions x2
+comic_sparse_caption_boost = 2.0
 comic_metrics_interval = 10
 comic_max_image_size = 960
 comic_log_every = 100
@@ -104,7 +107,7 @@ val_every = 100
 val_early_every = 25
 val_early_until = 100
 val_batches = 8 # ignored when comic_val_manifest is set
-comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v2_5120.json"
+comic_val_manifest = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/validation_manifests/combined_mangas_v3_int_4640.json" # integer coordinates, 29 trained families
 val_seed = 1234
 
 [data.comic_context_weights]

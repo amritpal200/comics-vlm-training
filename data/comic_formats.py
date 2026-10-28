@@ -23,7 +23,85 @@ NO_FENCE = " Do not use a Markdown code block."
 
 
 def dumps(value):
+    if _has_coordinate_token(value):
+        return _dumps_with_tokens(value)
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+# ---- coordinate formats (data v2; comic_coordinate_format) ----------------------------
+# "" keeps stored coordinates (e.g. 123.5); "integer" rounds box coordinates; "tokens"
+# rounds and writes each coordinate as one added token <cN>, N in 0..1000
+# (utils/add_coordinate_tokens.py adds them to the tokenizer and embedding). Only box
+# coordinates change: IDs, counts, page numbers and prompt reference boxes never do.
+COORDINATE_FORMATS = ("", "integer", "tokens")
+COORDINATE_TOKENS = [f"<c{i}>" for i in range(1001)]
+# Families whose whole answer is a box, a box list or box groups.
+BOX_ANSWER_FAMILIES = {"detection", "identity_retrieval", "identity_retrieval_crop", "speaker_links",
+                       "tail_links", "caption_localization", "panel_navigation", "panel_selection",
+                       "character_identity"}
+_BOX_FIELDS = {"bbox", "box", "boxes"}
+
+
+class Coordinate(int):
+    """A rounded box coordinate written as the added token <cN> by dumps()."""
+
+
+def _has_coordinate_token(value):
+    if isinstance(value, Coordinate):
+        return True
+    if isinstance(value, dict):
+        return any(_has_coordinate_token(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_coordinate_token(v) for v in value)
+    return False
+
+
+def _dumps_with_tokens(value):
+    if isinstance(value, Coordinate):
+        return f"<c{int(value)}>"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(str(k), ensure_ascii=False)}: {_dumps_with_tokens(v)}"
+                               for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_dumps_with_tokens(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _round(x, tokens):
+    value = min(1000, max(0, int(x + 0.5) if x >= 0 else 0))
+    return Coordinate(value) if tokens else value
+
+
+def _boxes(value, tokens):
+    """Round a box, a box list or box groups; anything else unchanged."""
+    if is_box(value):
+        return [_round(v, tokens) for v in value]
+    if isinstance(value, list) and value and all(is_box(b) or isinstance(b, list) for b in value):
+        return [_boxes(v, tokens) for v in value]
+    return value
+
+
+def _fields(value, tokens):
+    """Round boxes stored under box fields (bbox/box/boxes) anywhere in the answer."""
+    if isinstance(value, dict):
+        return {k: (_boxes(v, tokens) if k in _BOX_FIELDS else _fields(v, tokens)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_fields(v, tokens) for v in value]
+    return value
+
+
+def format_coordinates(output, family, coordinate_format):
+    """Answer with box coordinates in the requested format (unchanged for "")."""
+    if not coordinate_format:
+        return output
+    if coordinate_format not in COORDINATE_FORMATS:
+        raise ValueError(f"Unknown coordinate format: {coordinate_format}")
+    tokens = coordinate_format == "tokens"
+    if family in BOX_ANSWER_FAMILIES and isinstance(output, list):
+        return _boxes(output, tokens) if all(not isinstance(v, dict) for v in output) else _fields(output, tokens)
+    if family == "detection_multi" and isinstance(output, dict):
+        return {k: _boxes(v, tokens) for k, v in output.items()}
+    return _fields(output, tokens)
 
 
 def is_number(x):
@@ -204,8 +282,9 @@ def _structured_options(output, kind):
     return options
 
 
-def render_answer(output, answer_format, rng, family=None):
+def render_answer(output, answer_format, rng, family=None, coordinate_format=""):
     """Return (format instruction, assistant answer text, format actually used)."""
+    output = format_coordinates(output, family, coordinate_format)
     if answer_format == "json":  # legacy fixed wording
         return "Return the answer as a JSON value, without a Markdown code block.", dumps(output), "json"
     if answer_format == "wrapped":  # legacy fixed key

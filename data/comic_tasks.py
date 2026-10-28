@@ -52,7 +52,7 @@ class TaskSelector:
                  paraphrase_probability=0., relation_pairs_probability=0.,
                  drawn_references=True, hierarchical=False, group_correction=None,
                  density_multiplier=False, count_with_boxes_probability=0.,
-                 graph_relations_probability=0.):
+                 graph_relations_probability=0., sparse_page_panels=0, sparse_caption_boost=1.):
         from comic_maestro.instructions.context import weights_for
 
         if (len(page_probabilities) not in (3, 4)
@@ -104,6 +104,8 @@ class TaskSelector:
         self.count_with_boxes_probability = count_with_boxes_probability
         self.graph_relations_probability = graph_relations_probability
         self.phase = "main"
+        self.sparse_page_panels = sparse_page_panels
+        self.sparse_caption_boost = sparse_caption_boost
         self.paraphraser = None
         if paraphrases and paraphrase_probability > 0:
             from data.comic_paraphrase import Paraphraser
@@ -170,9 +172,18 @@ class TaskSelector:
         available = {cap: families for cap, families in available.items() if families}
         if not available:
             raise NoTask("No enabled single-page task after multipage fallback")
+        weights = self.weights
+        from data.comic_sampling import CAPTION_FAMILIES, SPARSE_EXCLUDED, is_sparse
+        if is_sparse(documents[0], self.sparse_page_panels):
+            # Few panels (cover, splash page): no detection, more page/panel descriptions.
+            available = {cap: kept for cap, families in available.items()
+                         if (kept := {f: e for f, e in families.items() if f not in SPARSE_EXCLUDED})}
+            if not available:
+                raise NoTask("No enabled single-page task on a sparse page")
+            weights = {**weights, **{f: weights.get(f, 1.) * self.sparse_caption_boost for f in CAPTION_FAMILIES}}
         cap = weighted_choice(list(available), self.context_weights, rng)
         families = available[cap]
-        family = weighted_choice(list(families), self.weights, rng)
+        family = weighted_choice(list(families), weights, rng)
         if family == "character_identity" and self.identity_pair_share is not None:
             recipe, question, length, task = self._balanced_identity(resolver, families[family], rng)
         else:
@@ -419,8 +430,12 @@ class TaskSelector:
         from data.comic_sampling import (FAMILY_WEIGHTS, SINGLE_GROUPS, density_multiplier,
                                          family_group, group_weights, weighted_pick)
 
+        from data.comic_sampling import SPARSE_EXCLUDED, is_sparse
         resolver = CompactResolver(document, self.catalog)
         eligible = self._eligible_entries(resolver, allow_drawn)
+        sparse = is_sparse(document, self.sparse_page_panels)
+        if sparse:
+            eligible = {f: e for f, e in eligible.items() if f not in SPARSE_EXCLUDED}
         groups = {}
         for family in eligible:
             group = family_group(family)
@@ -429,7 +444,10 @@ class TaskSelector:
         if not groups:
             raise NoTask("No enabled single-page task in any skill group")
         density = density_multiplier(document) if self.density_multiplier else 1.0
-        group = weighted_pick(group_weights(groups, self.phase, "single", self.group_correction, density), rng)
+        weights = group_weights(groups, self.phase, "single", self.group_correction, density)
+        if sparse and "captions" in weights:
+            weights["captions"] *= self.sparse_caption_boost
+        group = weighted_pick(weights, rng)
         family = weighted_pick({f: FAMILY_WEIGHTS.get(f, 1.) for f in groups[group]}, rng)
         if family == "character_identity" and self.identity_pair_share is not None:
             recipe, question, length, task = self._balanced_identity(
@@ -505,6 +523,9 @@ class TaskSelector:
         from data.comic_sampling import category_of, is_whole_page, recipe_phrase
         from data.comic_variants import region_relations
 
+        from data.comic_sampling import is_sparse
+        if is_sparse(document, self.sparse_page_panels):
+            return None  # the chain starts with detection, which sparse pages skip
         resolver = CompactResolver(document, self.catalog)
         eligible = self._eligible_entries(resolver, allow_drawn=False)
         whole = {}
@@ -533,7 +554,7 @@ class TaskSelector:
         return tasks
 
 
-def render_messages(task, page_count, answer_format="json", rng=None):
+def render_messages(task, page_count, answer_format="json", rng=None, coordinate_format=""):
     """Return (messages, format actually used). Only explicit task input enters
     the prompt; hidden annotations never do. ``rng`` picks the format wording/layout
     and, for one page, whether the image gets a "Page 1:" label. ``page_count`` is
@@ -541,7 +562,8 @@ def render_messages(task, page_count, answer_format="json", rng=None):
     from data.comic_formats import render_answer
 
     rng = rng or random.Random(0)
-    instruction, answer, used = render_answer(task["output"], answer_format, rng, task.get("family"))
+    instruction, answer, used = render_answer(task["output"], answer_format, rng, task.get("family"),
+                                              coordinate_format)
     prompt = task["instruction"]
     if task.get("input"):
         prompt += "\nReference data: " + json.dumps(task["input"], ensure_ascii=False, allow_nan=False)
@@ -566,17 +588,18 @@ def messages_for(task, page_count, answer_format="json", rng=None):
     return render_messages(task, page_count, answer_format, rng)[0]
 
 
-def render_conversation(tasks, page_count, formats, rng=None):
+def render_conversation(tasks, page_count, formats, rng=None, coordinate_format=""):
     """Multi-turn messages: the first turn carries the images exactly as in
     render_messages; later turns ask further questions about the same images.
     ``formats``: one answer format per task. Returns (messages, formats used)."""
     from data.comic_formats import render_answer
 
     rng = rng or random.Random(0)
-    messages, used = render_messages(tasks[0], page_count, formats[0], rng)
+    messages, used = render_messages(tasks[0], page_count, formats[0], rng, coordinate_format)
     used = [used]
     for task, answer_format in zip(tasks[1:], formats[1:]):
-        instruction, answer, actual = render_answer(task["output"], answer_format, rng, task.get("family"))
+        instruction, answer, actual = render_answer(task["output"], answer_format, rng, task.get("family"),
+                                                    coordinate_format)
         prompt = task["instruction"]
         if task.get("input"):
             prompt += "\nReference data: " + json.dumps(task["input"], ensure_ascii=False, allow_nan=False)

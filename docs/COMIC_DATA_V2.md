@@ -132,3 +132,47 @@ So e02 asks about 2.4× more questions per GPU-hour. Expected time: about 1.2× 
 - exact energon resume with multi-turn + hierarchical + late phase.
 
 Full suite: 245 passed; the 16 failures are the same as the baseline (`baseline_test_failures_dc76770.txt`).
+
+## Coordinate formats (`comic_coordinate_format`)
+
+| value | box in the answer | tokens for 2 boxes | needs |
+|---|---|---:|---|
+| `""` (default) | `[123.5, 4.5, 789.5, 999.5]` as stored | 52 | — |
+| `"integer"` | `[124, 5, 790, 1000]` | 37 | new manifest |
+| `"tokens"` | `[<c124>, <c5>, <c790>, <c1000>]` | 24 | `-coord` model + new manifest |
+
+- **Scope:** only answer box coordinates change. Prompt reference boxes keep digits, since benchmarks give
+  digits. IDs, counts and page numbers never change: boxes are found by an explicit whitelist
+  (`BOX_ANSWER_FAMILIES`, `bbox`/`box`/`boxes` fields, `detection_multi`), never by "a list of 4
+  numbers".
+- **Rounding:** x + 0.5 toward the nearer integer, clipped to 0..1000.
+- **Tokens:** `utils/add_coordinate_tokens.py` makes a copy of the base model:
+  - `<c0>`..`<c1000>` are added as regular tokens (ids 248077–249077);
+  - the tied embedding grows 248,320 → 249,088 rows; the original rows are bit-identical;
+  - each `<cN>` starts as the mean of the digit-token embeddings of "N" plus 2% noise.
+
+  Training, checkpoints and export read the vocabulary from `config.json`, so they need no change:
+  `model_dir` just points at the copy. Evaluation decodes `<cN>` to N before scoring
+  (`Evaluation/eval_core/scoring.py: decode_coordinates`), which is a no-op for other models.
+- **Validation:** the encoding policy records the coordinate format only when it's set, so existing
+  manifests stay valid with the default.
+- **Measured (150 real samples):** supervised tokens per sample are 610 (stored) → 533 (integer) → 462
+  (tokens).
+
+## Base settings from 2026-10-27 (code defaults)
+
+The project decided that these apply to every new run, so they're code defaults:
+
+| setting | default | runs before (pin to reproduce) |
+|---|---|---|
+| `comic_coordinate_format` | `"integer"` | `""` |
+| `comic_sparse_page_panels` | `2` | `0` |
+| `comic_sparse_caption_boost` | `2.0` | (unused) |
+
+- **Sparse pages:** a page with ≤ 2 MAGI-v3 panels (covers, title and splash pages; ~23% of pages) gets no
+  detection task, and its caption tasks (page and panel descriptions, caption selection/localization)
+  get ×2 weight. On real pages: sparse pages 0% detection / 31% captions, normal pages 24% / 14%.
+  Grounded chains (which start with detection) skip sparse pages.
+- **Reproducing older runs:** e01's frozen config pins `comic_coordinate_format = ""` and
+  `comic_sparse_page_panels = 0`. The resume contract treats those old values as absent, so
+  checkpoints from before still resume when pinned.

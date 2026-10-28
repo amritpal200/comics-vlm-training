@@ -94,6 +94,11 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if (not turns or any(k < 1 for k in turns) or any(not math.isfinite(v) or v < 0 for v in turns.values())
                 or not sum(turns.values()) > 0):
             raise ValueError("comic_turns_weights needs positive turn counts and weights")
+        if data_args.comic_sparse_page_panels < 0 or not data_args.comic_sparse_caption_boost > 0:
+            raise ValueError("comic_sparse_page_panels must be >= 0 and comic_sparse_caption_boost > 0")
+        from data.comic_formats import COORDINATE_FORMATS
+        if data_args.comic_coordinate_format not in COORDINATE_FORMATS:
+            raise ValueError(f"comic_coordinate_format must be one of {COORDINATE_FORMATS}")
         if data_args.comic_group_weights_file and not data_args.comic_hierarchical_sampling:
             raise ValueError("comic_group_weights_file needs comic_hierarchical_sampling")
         for name in ("comic_chain_probability", "comic_count_with_boxes_probability",
@@ -136,6 +141,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 density_multiplier=self.data_args.comic_density_multiplier,
                 count_with_boxes_probability=self.data_args.comic_count_with_boxes_probability,
                 graph_relations_probability=self.data_args.comic_graph_relations_probability,
+                sparse_page_panels=self.data_args.comic_sparse_page_panels,
+                sparse_caption_boost=self.data_args.comic_sparse_caption_boost,
             )
             self._adaptive = None
             # One versioned state file carries adaptive multipliers and the sampling phase.
@@ -230,7 +237,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
         # "structured" falls back to "dictionary" when the answer has no shape-specific layout.
         if len(tasks) == 1:
             tasks = [task]  # load-time variants may have replaced the selected task
-            messages, task["answer_format"] = render_messages(task, len(images), answer_format, rng)
+            messages, task["answer_format"] = render_messages(
+                task, len(images), answer_format, rng, self.data_args.comic_coordinate_format)
         else:
             formats = [answer_format]
             for _ in tasks[1:]:
@@ -239,7 +247,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                     weights = self.data_args.comic_format_weights
                     chosen = rng.choices(list(weights), weights=list(weights.values()))[0]
                 formats.append(chosen)
-            messages, used = render_conversation(tasks, len(images), formats, rng)
+            messages, used = render_conversation(tasks, len(images), formats, rng,
+                                                 self.data_args.comic_coordinate_format)
             for item, actual in zip(tasks, used):
                 item["answer_format"] = actual
         task["turn_summary"] = [(t["family"], t["answer_format"], t.get("skill_group"), bool(t.get("chain")))

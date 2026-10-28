@@ -452,6 +452,15 @@ class Data:
     # Share of single-page speaker/tail/identity draws answered as a page graph:
     # numbered node lists plus ID links, no boxes in the prompt (graph_* families).
     comic_graph_relations_probability: float = 0.0
+    # Box coordinates in answers: "" as stored (e.g. 123.5), "integer" rounded (a box is
+    # ~30% fewer tokens), "tokens" one added token <cN> per coordinate; "tokens" needs a
+    # model prepared by utils/add_coordinate_tokens.py. Prompts keep digits.
+    comic_coordinate_format: str = "integer"  # base from 2026-10-27; "" = as stored (runs before)
+    # Pages with at most this many panels (covers, title and splash pages): no detection
+    # task; caption tasks (page and panel descriptions) get comic_sparse_caption_boost x
+    # weight. 0 disables (runs before 2026-10-27).
+    comic_sparse_page_panels: int = 2
+    comic_sparse_caption_boost: float = 2.0
     # Adaptive family weights from validation (data/comic_adaptive.py): after each
     # validation from comic_adaptive_start_step, families improving least get a
     # slightly higher sampling weight (<= +-max_step per update, within

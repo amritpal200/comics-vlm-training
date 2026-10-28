@@ -27,13 +27,18 @@ def encoding_policy(encoder):
     vocab = backend.to_str() if backend is not None else getattr(tokenizer, "get_vocab", lambda: {})()
     processor = getattr(encoder, "processor", None)
     image_processor = getattr(processor, "image_processor", None)
-    return json.loads(json.dumps({"seq_len": encoder.row_length,
+    policy = {"seq_len": encoder.row_length,
             "image_limit": encoder.data_args.comic_max_image_size,
             "tokenizer": digest(vocab),
             "chat_template": getattr(processor, "chat_template", None),
             "image_processor": image_processor.to_dict() if image_processor is not None else {},
             "image_token_id": encoder.image_token_id,
-            "answer_format_version": FORMAT_VERSION}))
+            "answer_format_version": FORMAT_VERSION}
+    # Only when set, so manifests built before the switch existed stay valid.
+    coordinates = getattr(encoder.data_args, "comic_coordinate_format", "")
+    if coordinates:
+        policy["coordinate_format"] = coordinates
+    return json.loads(json.dumps(policy))
 
 
 def page_record(root, shard, item, document, image=None):

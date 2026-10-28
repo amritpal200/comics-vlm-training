@@ -146,6 +146,54 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(reader.phase(1), "late")
 
 
+class CoordinateFormatTests(unittest.TestCase):
+    def render(self, output, family, fmt, answer_format="normal"):
+        from data.comic_formats import render_answer
+        return render_answer(output, answer_format, random.Random(0), family, fmt)[1]
+
+    def test_default_is_unchanged(self):
+        out = [[123.5, 4.5, 789.5, 999.5]]
+        self.assertEqual(self.render(out, "detection", ""), json.dumps(out))
+
+    def test_integer_rounds_only_box_coordinates(self):
+        self.assertEqual(self.render([[123.5, 4.4, 789.5, 999.6]], "detection", "integer"), "[[124, 4, 790, 1000]]")
+        # IDs, counts and page numbers that look like boxes stay as they are
+        self.assertEqual(self.render([2, 0, 1, 3], "reading_order", "integer"), "[2, 0, 1, 3]")
+        self.assertEqual(self.render([2, 1, 5, 4], "sequence_page_counts", "tokens"), "[2, 1, 5, 4]")
+        nav = self.render({"page": 3, "bbox": [92.5, 68.5, 924.5, 277.5]}, "sequence_navigation", "integer")
+        self.assertEqual(json.loads(nav), {"page": 3, "bbox": [93, 69, 925, 278]})
+        graph = {"texts": [{"id": 1, "bbox": [1.5, 2.5, 3.5, 4.5]}], "characters": [{"id": 1, "bbox": [5.5, 6, 7, 8]}],
+                 "speaker_links": [[1, 1]]}
+        self.assertEqual(json.loads(self.render(graph, "graph_speaker", "integer"))["speaker_links"], [[1, 1]])
+        grounded = json.loads(self.render({"boxes": [[0.5, 1.5, 2.5, 3.5]], "count": 1}, "counting_grounded", "integer"))
+        self.assertEqual(grounded, {"boxes": [[1, 2, 3, 4]], "count": 1})
+        multi = json.loads(self.render({"panels": [[0.5, 0.5, 9.5, 9.5]], "tails": []}, "detection_multi", "integer"))
+        self.assertEqual(multi, {"panels": [[1, 1, 10, 10]], "tails": []})
+        self.assertEqual(self.render([[1, 2], [3, 4]], "speaker_pairs", "tokens"), "[[1, 2], [3, 4]]")
+
+    def test_tokens_in_every_answer_format(self):
+        out = [[123.5, 4.5, 789.5, 999.5]]
+        for answer_format in ("normal", "list", "dictionary", "structured"):
+            for seed in range(6):
+                from data.comic_formats import render_answer
+                text = render_answer(out, answer_format, random.Random(seed), "detection", "tokens")[1]
+                for token in ("<c124>", "<c5>", "<c790>", "<c1000>"):
+                    self.assertIn(token, text, (answer_format, text))
+                self.assertNotIn("123.5", text)
+        groups = self.render([[[1.5, 2.5, 3.5, 4.5]], [[5, 6, 7, 8]]], "character_identity", "tokens")
+        self.assertEqual(groups, "[[[<c2>, <c3>, <c4>, <c5>]], [[<c5>, <c6>, <c7>, <c8>]]]")
+
+    def test_policy_unchanged_when_off(self):
+        from data.comic_validation import encoding_policy
+        stub = type("E", (), {})()
+        stub.tokenizer = type("T", (), {"get_vocab": lambda self: {"a": 1}})()
+        stub.row_length, stub.image_token_id = 8192, 10
+        stub.data_args = Data(comic_coordinate_format="")
+        self.assertNotIn("coordinate_format", encoding_policy(stub))
+        stub.data_args = Data(comic_coordinate_format="integer")
+        self.assertEqual(encoding_policy(stub)["coordinate_format"], "integer")
+
+
 class SyntheticDataTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -234,6 +282,25 @@ class SyntheticDataTests(unittest.TestCase):
             self.assertFalse((task.get("render") or {}).get("draw"))
             self.assertIn(task["skill_group"], SINGLE_GROUPS)
 
+    def test_sparse_pages_skip_detection_and_favor_captions(self):
+        from data.comic_sampling import CAPTION_FAMILIES, panel_count
+        self.assertTrue(all(panel_count(d) <= 2 for d in self.docs))  # fixture pages have 1 panel
+        for hierarchical in (False, True):
+            counts = {}
+            for panels in (0, 2):
+                enc = self.encoder(self.data(comic_sparse_page_panels=panels, comic_hierarchical_sampling=hierarchical,
+                                             comic_multi_detection_probability=0.))
+                enc._resources()
+                families = [enc._selector.select(self.docs[:1], random.Random(seed))[0]["family"] for seed in range(150)]
+                counts[panels] = families
+            self.assertIn("detection", counts[0], hierarchical)
+            self.assertNotIn("detection", counts[2], hierarchical)
+            captions = lambda fams: sum(f in CAPTION_FAMILIES for f in fams)
+            self.assertGreater(captions(counts[2]), captions(counts[0]), hierarchical)
+        enc = self.encoder(self.data(comic_sparse_page_panels=2))
+        enc._resources()
+        self.assertIsNone(enc._selector.chain(self.docs[0], random.Random(0)))
+
     def test_contract_keeps_old_checkpoints_resumable(self):
         from data.comic_contract import contract
         from train.config import Training
@@ -241,6 +308,10 @@ class SyntheticDataTests(unittest.TestCase):
         default = contract(self.data(), training, 1)["settings"]
         for key in ("comic_turns_weights", "comic_hierarchical_sampling", "comic_drawn_references"):
             self.assertNotIn(key, default)
+        # Runs from before the new base settings resume with them pinned to the old values.
+        old = contract(self.data(comic_coordinate_format="", comic_sparse_page_panels=0), training, 1)["settings"]
+        self.assertNotIn("comic_coordinate_format", old)
+        self.assertNotIn("comic_sparse_page_panels", old)
         changed = contract(self.data(comic_turns_weights={2: 1.0}), training, 1)["settings"]
         self.assertIn("comic_turns_weights", changed)
 

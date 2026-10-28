@@ -9,6 +9,8 @@ V2_DEFAULTS = {
     "comic_drawn_references": True, "comic_turns_weights": {1: 1.0}, "comic_chain_probability": 0.0,
     "comic_hierarchical_sampling": False, "comic_group_weights_file": "", "comic_density_multiplier": False,
     "comic_count_with_boxes_probability": 0.0, "comic_graph_relations_probability": 0.0,
+    "comic_coordinate_format": "",  # values of the runs before these switches existed
+    "comic_sparse_page_panels": 0, "comic_sparse_caption_boost": 2.0,
 }
 
 

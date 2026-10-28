@@ -27,6 +27,10 @@ cp "$CONFIG" "$OUT/config.toml"
 { echo "experiment=$EXP"; echo "job=$SLURM_JOB_ID"; echo "submitted=$(date -Is)"
   echo "git=$(git rev-parse HEAD 2>/dev/null || echo unknown)"; echo "overrides=$*"; } > "$OUT/experiment.txt"
 export COMIC_MN5_PRODUCTION_CONFIG="$CONFIG"
+# The production launcher passes COMIC_VAL_MANIFEST explicitly; use the experiment's own.
+VAL_MANIFEST="$(sed -n 's/^comic_val_manifest *= *"\([^"]*\)".*/\1/p' "$CONFIG")"
+export COMIC_VAL_MANIFEST="${COMIC_VAL_MANIFEST:-$VAL_MANIFEST}"
+echo "val_manifest=$COMIC_VAL_MANIFEST" >> "$OUT/experiment.txt"
 # Production launcher (checks, env, val manifest); later options override its defaults.
 exec bash scripts/comic_mn5_production.sbatch \
   --training.output-dir "$OUT" \

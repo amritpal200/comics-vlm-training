@@ -82,6 +82,9 @@ comic_adaptive_rate = 0.5
 comic_adaptive_max_step = 0.1 # at most +-10% per validation
 comic_adaptive_max_ratio = 1.5 # within x0.67-x1.5 of the configured weight
 comic_answer_format = "mixed"
+# Pinned to run 1 behavior (these switches came later with other defaults).
+comic_coordinate_format = ""
+comic_sparse_page_panels = 0
 comic_metrics_interval = 10
 comic_max_image_size = 960
 comic_log_every = 100
