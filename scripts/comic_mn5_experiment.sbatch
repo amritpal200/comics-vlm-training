@@ -33,7 +33,12 @@ export COMIC_MN5_PRODUCTION_CONFIG="$CONFIG"
 VAL_MANIFEST="$(sed -n 's/^comic_val_manifest *= *"\([^"]*\)".*/\1/p' "$CONFIG")"
 export COMIC_VAL_MANIFEST="${COMIC_VAL_MANIFEST:-$VAL_MANIFEST}"
 echo "val_manifest=$COMIC_VAL_MANIFEST" >> "$OUT/experiment.txt"
+# comic_mn5.sbatch passes the base model dir; use the experiment's own (e.g. the -coord model).
+MODEL_DIR="$(sed -n 's/^model_dir *= *"\([^"]*\)".*/\1/p' "$CONFIG")"
+[[ -n "$MODEL_DIR" && -r "$MODEL_DIR/config.json" ]] || { echo "Missing model_dir in $CONFIG: $MODEL_DIR" >&2; exit 1; }
+echo "model_dir=$MODEL_DIR" >> "$OUT/experiment.txt"
 # Production launcher (checks, env, val manifest); later options override its defaults.
 exec bash scripts/comic_mn5_production.sbatch \
+  --training.model-dir "$MODEL_DIR" \
   --training.output-dir "$OUT" \
   --wandb.run-name "$EXP-$SLURM_JOB_ID" "$@"
