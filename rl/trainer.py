@@ -37,6 +37,14 @@ class RLTrainer(Trainer):
         self.rl = cfg.rl
         if self.rl.objective not in ("dapo", "gspo"):
             raise ValueError(f"Unknown RL objective: {self.rl.objective}")
+        if self.rl.reward not in ("shared", "perception"):
+            raise ValueError(f"Unknown RL reward: {self.rl.reward}")
+        self.baseline = {}
+        if self.rl.baseline_file and Path(self.rl.baseline_file).is_file():
+            results = json.loads(Path(self.rl.baseline_file).read_text())["results"]
+            self.baseline = {v["family"]: v["mean_reward"] for v in results.values() if v["pool"] == "sft"}
+        elif self.rl.baseline_file:   # logging only: never stop a queued run for it
+            logger.warning(f"RL baseline file not found, no rl/progress logs: {self.rl.baseline_file}")
         if self.training_args.data_parallel != "ddp" or self.training_args.tp_size != 1:
             raise ValueError("RL needs data_parallel='ddp' and tp_size=1")
         if self.model_args.train_vit:
@@ -124,18 +132,35 @@ class RLTrainer(Trainer):
         return iou_schedule(self.rl_state["step"] / max(1, self.rl.steps)) if self.rl.iou_schedule else EQUAL_IOU_WEIGHTS
 
     def _score(self, prompt, rollouts, stats):
+        from rl.perception import RC_FAMILIES, perception_reward
         from rl.rewards import reward
         weights = self._iou_weights()
         values = []
         family, pool = prompt["family"], prompt["pool"]
+        perception = self.rl.reward == "perception"
         for r in rollouts:
             if r.truncated:  # overlong: reward 0 (invalid under strict parsing), counted separately
-                result_total, valid = 0.0, False
+                result_total, valid, shared = 0.0, False, 0.0
                 stats[f"truncated/{family}"] += 1
             else:
                 result = reward(prompt["task"], prompt["spec"], r.text, iou_weights=weights)
-                result_total, valid = result.total, result.valid
+                result_total, valid, shared = result.total, result.valid, result.total
+                if perception:
+                    result = perception_reward(prompt["task"], prompt["spec"], r.text, iou_weights=weights)
+                    result_total, valid = result.total, result.valid
+                    if family in RC_FAMILIES:   # each RC reward component, per family
+                        for name, value in result.components.items():
+                            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                                stats[f"component_sum/{family}/{name}"] += value
+                        stats[f"component_n/{family}"] += 1
             values.append(result_total)
+            # Shared reward on the same rollouts: RA, RB and RC on one scale (equal to the
+            # training reward unless rl.reward = "perception").
+            stats[f"shared_reward_sum/{family}"] += shared
+            stats[f"pass/{family}"] += float(result_total >= 0.9)
+            if pool == "sft":
+                stats[f"sft_shared_sum/{family}"] += shared
+                stats[f"sft_n/{family}"] += 1
             stats[f"reward_sum/{family}"] += result_total
             stats[f"reward_n/{family}"] += 1
             stats[f"pool_reward_sum/{pool}"] += result_total
@@ -176,6 +201,8 @@ class RLTrainer(Trainer):
             for prompt, rollouts in zip(prompts, outputs):
                 rewards = self._score(prompt, rollouts, stats)
                 _, std = group_advantages([rewards])
+                stats[f"group_std_sum/{prompt['family']}"] += float(std[0])   # difficulty: reward spread
+                stats[f"group_n/{prompt['family']}"] += 1
                 stats["groups"] += 1
                 seen_total += 1
                 if bool(keep_groups(std, self.rl.min_group_std)[0]):
@@ -417,6 +444,20 @@ class RLTrainer(Trainer):
                 log[f"rl/pool_validity/{name}"] = total[f"valid/{name}"] / max(1, total[f"pool_n/{name}"])
             elif kind == "entropy_sum":
                 log[f"rl/entropy/{name}"] = total[key] / max(1, total[f"entropy_n/{name}"])
+            elif kind == "shared_reward_sum":
+                n = max(1, total[f"reward_n/{name}"])
+                log[f"rl/shared_reward/{name}"] = total[key] / n
+                log[f"rl/pass_rate/{name}"] = total[f"pass/{name}"] / n
+            elif kind == "group_std_sum":
+                log[f"rl/group_reward_std/{name}"] = total[key] / max(1, total[f"group_n/{name}"])
+            elif kind == "component_sum":
+                family = name.split("/")[0]
+                log[f"rl/component/{name}"] = total[key] / max(1, total[f"component_n/{family}"])
+            elif kind == "sft_shared_sum" and name in self.baseline:
+                log[f"rl/progress/{name}"] = total[key] / max(1, total[f"sft_n/{name}"]) - self.baseline[name]
+        if self.rl.reward == "perception":
+            log["rl/shared_reward"] = sum(v for k, v in total.items() if k.startswith("shared_reward_sum/")) / max(
+                1, total["responses"])
         wandb.log(log, step=self.global_step)
         clip = "seq_clip" if "rl/seq_clip_low_fraction" in log else "clip"   # GSPO: per response; DAPO: per token
         logger.info("RL step %d: reward %s | valid groups %d/%d | %s low %.3f high %.3f | len %.0f | %.1fs (gen %.1fs)",

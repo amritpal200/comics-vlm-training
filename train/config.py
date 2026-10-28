@@ -553,6 +553,12 @@ class RL:
     """RL post-training (post_training/00_RL_GENERAL.md, RA_DAPO.md; rl/trainer.py).
     Unused by supervised training."""
     objective: str = "dapo"
+    # Training reward: "shared" (rl/rewards.py, RA/RB) or "perception" (rl/perception.py, RC).
+    # With "perception" the shared reward is still computed and logged on the same rollouts.
+    reward: str = "shared"
+    # Optional utils/rl_baseline.py output: logs rl/progress/<family> = shared reward on the
+    # sft pool minus the baseline's mean reward (difficulty and learning progress per family).
+    baseline_file: str = ""
     prompts: str = ""                 # directory from utils/build_rl_prompts.py
     steps: int = 300                  # RL optimizer steps (SFT guard steps come on top)
     prompts_per_rank: int = 4         # valid prompt groups per rank per step (after refills)

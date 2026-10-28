@@ -145,6 +145,7 @@ log_topk = false
 
 [rl]
 objective = "dapo"
+baseline_file = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/rl_prompts/baseline_step2393_sft_merged.json" # logging only: rl/progress/*
 prompts = "/gpfs/scratch/ehpc543/uab637759/comic-vlm/datasets/rl_prompts/v1"
 # Sized for GPU utilization: 8 prompts/rank -> ~90 sequences per generate call (4 gave ~40).
 # 200 rollout batches x 128 prompts x 4 updates = 800 updates (25.6k prompts, no repeats).

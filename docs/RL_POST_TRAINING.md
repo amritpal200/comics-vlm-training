@@ -1,7 +1,7 @@
 # RL post-training: implementation status
 
-Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` and `RB_GSPO.md`
-(`RC_PERCEPTION_R1.md` is not implemented yet).
+Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md`, `RB_GSPO.md` and
+`RC_PERCEPTION_R1.md` (all implemented).
 
 | part | status | code |
 |---|---|---|
@@ -14,8 +14,9 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` 
 | R0.5 loop, SFT guard, dynamic sampling | done | `rl/trainer.py` |
 | RA DAPO objective | done | `rl/dapo.py`, `rl/policy.py: dapo_backward` |
 | RB GSPO objective | done | `rl/gspo.py`, `rl/policy.py: gspo_backward`; `rl.objective = "gspo"` |
+| RC Perception-R1 reward | done | `rl/perception.py`; `rl.reward = "perception"` (DAPO objective unchanged) |
 | launch | done | `train/train_rl.py`; `scripts/comic_mn5_experiment.sbatch` picks it for configs with `[rl]` |
-| config | done | `configs/mn5/experiments/ra_dapo.toml`, `rb_gspo.toml` |
+| config | done | `configs/mn5/experiments/ra_dapo.toml`, `rb_gspo.toml`, `rc_perception.toml` |
 
 ## How a step works (`rl/trainer.py`)
 
@@ -63,7 +64,6 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` 
   - RL resume (start a new run instead);
   - the optional curriculum;
   - the per-step logs of predicted vs target box count, duplicate boxes and empty retrieval answers;
-  - RC (Perception-R1).
 
 ## RB GSPO
 
@@ -82,6 +82,33 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` 
   The length reward and share are logged for RA too, so both tracks can be compared.
 - **Watch in the smoke test:** if `seq_clip_*_fraction` is near 0, the 3e-4/4e-4 band is too wide for
   lr 1e-6; if it is near 1 (most responses get no gradient), it is too tight.
+
+## RC Perception-R1 reward
+
+- **Only the reward changes** (`rl.reward = "perception"`); the DAPO update is the same code as RA.
+  `rc_perception.toml` equals `ra_dapo.toml` except `reward` and the run name (tested).
+- **RC rows** (`rl/perception.py`), weights exploratory as in the plan:
+  - detection / detection_multi: `0.6 F1 + 0.3 matched_IoU + 0.1 count_accuracy`;
+  - counting_grounded: `count × agreement + 0.3 F1`, capped at 1 (agreement 1 if count == boxes, else 0.5);
+  - identity_retrieval(_crop): `0.7 F1@0.5 + 0.3 matched_IoU`;
+  - graph_*: `0.3 node F1 + 0.1 node matched_IoU + 0.6 pair F1`;
+  - all other families: the shared reward.
+- **matched_IoU:** the 1:1 assignment that maximizes the summed IoU (no IoU threshold, so it is smooth),
+  summed IoU / max(predicted, target). Equals the plan's mean matched IoU × matches / max(P, T).
+- **F1** uses the same IoU weights (or schedule) as RA.
+- **Cold-start re-checks use the shared reward**, so excluded families enter by the same criterion in RA,
+  RB and RC.
+- **Logs:**
+  - `rl/component/<family>/<name>` (f1, matched_iou, count_accuracy, count, agreement, node_f1, …);
+  - `rl/shared_reward/<family>` and `rl/shared_reward` (the shared reward on the same rollouts);
+  - `rl/pass_rate/<family>`, `rl/group_reward_std/<family>` (difficulty, all tracks);
+  - `rl/progress/<family>` (shared reward on the sft pool minus the step-2393 baseline, when
+    `rl.baseline_file` is set; all three configs set it).
+- **Check:** reference answers score exactly 1 under the RC reward in all three format pools
+  (288 real items, 8 RC families).
+- **Baseline file:** `baseline_step2393_sft_merged.json` merges the three baseline runs (22 families;
+  caption_selection, character_identity, counting and counting_grounded were not in the saved files,
+  so they have no progress curve).
 
 ## Measured
 
@@ -109,7 +136,10 @@ Plans: `Code_trainVLM/post_training/00_RL_GENERAL.md` (shared R0), `RA_DAPO.md` 
   - length normalization; clip bounds for positive and negative advantages;
   - `gspo_backward` on a tiny model equals the direct loss;
   - old log-probs computed once before the first update and reused by mini-batch 2.
-- Full suite: 280 passed; the 16 baseline failures are unchanged.
+- `models/tests/test_rl_perception.py` (11 tests), covering the list in RC_PERCEPTION_R1.md: rewards in
+  [0, 1]; matched_IoU smooth under shifts and not increasing when correct boxes are removed; grounded
+  counting consistent-but-wrong < correct with small box error; RC config = RA config except the reward.
+- Full suite: 292 passed; the 16 baseline failures are unchanged.
 
 ## Run order
 
