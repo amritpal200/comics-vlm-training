@@ -67,6 +67,8 @@ def forward_backward(
     examples = [b.pop("num_examples", None) for b in batches]
     sqrt_weights = [b.pop("loss_weights_sqrt", None) for b in batches]
     sqrt_norms = [b.pop("loss_norm_sqrt", None) for b in batches]
+    for b in batches:
+        b.pop("link_token_mask", None)   # logging only; the weights already carry it
     local_tokens = sum(b.pop("num_valid_tokens") for b in batches)
     if loss_normalization == "example":
         if any(w is None for w in weights) or any(e is None for e in examples):

@@ -29,6 +29,8 @@ class ComicMetrics:
             for axis in ("pages", "requested_pages", "context", "requested_context"):
                 counts[f"{axis}/{record[axis]}"] += 1
             counts.update({f"skips/{k}": v for k, v in record.get("skips", {}).items()})
+            for family, n in (record.get("link_tokens") or {}).items():   # e04 link-weighted tokens
+                counts[f"link_tokens/{family}"] += n
         self.total.update(counts)
         self.window.update(counts)
 
@@ -145,6 +147,10 @@ def validation_metrics(groups):
                         f"val/{name}/teacher_forced_token_accuracy": correct / max(1, tokens),
                         f"val/{name}/assistant_tokens": tokens,
                         f"val/{name}/examples": examples})
+    for name, (loss, tokens, _, _) in combined.items():
+        # e04: share of a family's (unweighted) validation loss that comes from link tokens
+        if name.startswith("link/") and f"family/{name[5:]}" in combined:
+            metrics[f"val/link_loss_share/{name[5:]}"] = loss / max(1e-9, combined[f"family/{name[5:]}"][0])
     families = [values for name, values in combined.items()
                 if name.startswith("family/") and values[1] > 0]
     if families:

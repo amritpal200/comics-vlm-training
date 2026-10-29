@@ -72,6 +72,8 @@ class PackedSample(Sample):
     image_grid_thw: torch.Tensor | None
     length: int
     comic: dict | None = None
+    # (L,) per-token loss multiplier aligned with `labels` (link tokens, e04); None = all 1.
+    loss_multiplier: torch.Tensor | None = None
 
 
 class PackedBatchEncoder(TaskEncoder):
@@ -151,6 +153,37 @@ class PackedBatchEncoder(TaskEncoder):
             pos = end
         return labels
 
+    def link_multiplier(self, messages, ids, labels):
+        """(L,) multiplier on unshifted label positions from the `link_spans` that the comic
+        encoder put on assistant answers (character spans + weight); None when there are none.
+        An answer whose tokens do not appear verbatim before its <|im_end|> keeps weight 1."""
+        answers = [part for m in messages if m["role"] == "assistant"
+                   for part in m["content"] if isinstance(part, dict) and part.get("type") == "text"]
+        if not any(part.get("link_spans") for part in answers):
+            return None
+        runs = supervised_runs((labels != -100).int())
+        if len(runs) != len(answers):
+            return None
+        multiplier = torch.ones(len(ids))
+        for (start, end), part in zip(runs, answers):
+            spans = part.get("link_spans")
+            if not spans:
+                continue
+            encoded = self.tokenizer(part["text"], add_special_tokens=False, return_offsets_mapping=True)
+            tokens = encoded["input_ids"]
+            run = ids[start:end]
+            if self.EOS_token not in run:
+                continue
+            body_end = start + run.index(self.EOS_token)
+            offset = body_end - len(tokens)
+            if offset < start or ids[offset:body_end] != tokens:
+                continue
+            for j, (a, b) in enumerate(encoded["offset_mapping"]):
+                for s, e, weight in spans:
+                    if a < e and b > s:
+                        multiplier[offset + j] = max(float(multiplier[offset + j]), weight)
+        return multiplier
+
     @stateless(restore_seeds=True)
     def encode_sample(self, sample: EnergonSample) -> PackedSample:
         return self.encode_prepared_sample(sample)
@@ -189,6 +222,9 @@ class PackedBatchEncoder(TaskEncoder):
 
         shifted = torch.full_like(labels, -100)
         shifted[:-1] = labels[1:]
+        multiplier = self.link_multiplier(sample.messages, input_ids.tolist(), labels)
+        if multiplier is not None:   # weight of predicting token t sits at position t - 1
+            multiplier = torch.cat([multiplier[1:], torch.ones(1)])
 
         grid_thw = inputs.get("image_grid_thw")
         if grid_thw is not None and grid_thw.ndim == 3:
@@ -233,6 +269,7 @@ class PackedBatchEncoder(TaskEncoder):
             pixel_values=pixel_values,
             image_grid_thw=grid_thw,
             length=length,
+            loss_multiplier=multiplier,
         )
 
     def select_samples_to_pack(self, samples: list[PackedSample]) -> list[list[PackedSample]]:
@@ -287,7 +324,11 @@ class PackedBatchEncoder(TaskEncoder):
         # ground that keeps more signal on long answers (box lists, structures).
         # Each assistant turn (contiguous supervised run) is one example; a single-turn
         # sample has exactly one run, so this equals per-sample weighting there.
+        # Link tokens (e04, loss_multiplier) get their weight multiplied; the normalizers
+        # stay as they are, so answers with more links weigh somewhat more in total.
         weights, sqrt_weights, sqrt_total, turns = [], [], 0., 0
+        multipliers = {id(s): getattr(s, "loss_multiplier", None) for row in rows for s in row}
+        links = [] if any(m is not None for m in multipliers.values()) else None
         for row in rows:
             for s in row:
                 supervised = (s.labels != -100).float()
@@ -298,11 +339,20 @@ class PackedBatchEncoder(TaskEncoder):
                     w_sqrt[start:end] = 1. / n ** .5
                     sqrt_total += n ** .5
                     turns += 1
+                multiplier = multipliers[id(s)]
+                if multiplier is not None:
+                    w *= multiplier
+                    w_sqrt *= multiplier
                 weights.append(w)
                 sqrt_weights.append(w_sqrt)
+                if links is not None:
+                    links.append((multiplier > 1) & (s.labels != -100) if multiplier is not None
+                                 else torch.zeros(s.length, dtype=torch.bool))
             pad = torch.zeros(self.row_length - sum(s.length for s in row))
             weights.append(pad)
             sqrt_weights.append(pad)
+            if links is not None:
+                links.append(torch.zeros(len(pad), dtype=torch.bool))
         batch = {
             "input": torch.cat(input_ids),
             "labels": labels,
@@ -316,6 +366,8 @@ class PackedBatchEncoder(TaskEncoder):
             "num_tokens": sum(s.length for s in samples),
             "num_samples": len(samples),
         }
+        if links is not None:
+            batch["link_token_mask"] = torch.cat(links)   # logging only (validation link loss)
         with_images = [s for s in samples if s.pixel_values is not None]
         if with_images:
             batch["pixel_values"] = torch.cat([s.pixel_values for s in with_images])

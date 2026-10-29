@@ -452,6 +452,19 @@ class Data:
     # Share of single-page speaker/tail/identity draws answered as a page graph:
     # numbered node lists plus ID links, no boxes in the prompt (graph_* families).
     comic_graph_relations_probability: float = 0.0
+    # e04 associations (data/comic_assoc.py, Code_trainVLM/sft/d_assoc.md). Layout of a graph
+    # draw, {inline, edges, box_pairs: weight}; empty = edge list only (e02 behavior).
+    comic_graph_layouts: dict[str, float] = field(default_factory=dict)
+    # Inline draws: share answered as the full graph (characters, tails, texts, all links).
+    comic_graph_inline_full_share: float = 0.4
+    # Multi-turn samples starting with an inline graph: share whose second turn writes the
+    # same links as box pairs (the benchmark layout).
+    comic_graph_chain_probability: float = 0.0
+    # Loss weight of link-value tokens (inline speaker/tail/identity numbers, edge-list IDs;
+    # not null) and of the ID values in speaker/tail/identity_pairs answers. Multiplies the
+    # per-token weights; the normalizer is unchanged. 1 = off.
+    comic_link_token_weight: float = 1.0
+    comic_pair_token_weight: float = 1.0
     # Box coordinates in answers: "" as stored (e.g. 123.5), "integer" rounded (a box is
     # ~30% fewer tokens), "tokens" one added token <cN> per coordinate; "tokens" needs a
     # model prepared by utils/add_coordinate_tokens.py. Prompts keep digits.

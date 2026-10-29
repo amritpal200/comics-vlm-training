@@ -165,6 +165,9 @@ def task_topics(task):
     transcript after OCR, links after a page structure, ...)."""
     family = task.get("family", "")
     category = task.get("category")
+    if task.get("assoc"):
+        # e04 graph draws (inline, edges, box pairs) reveal objects, links and identities.
+        return {"objects:*", "links:speaker", "links:tail", "identity"}
     if family == "page_structure":
         return {"objects:*", "links:speaker", "links:tail", "identity", "order", "text"}
     if family in ("detection", "counting", "counting_grounded"):

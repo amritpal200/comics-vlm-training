@@ -102,7 +102,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
         if data_args.comic_group_weights_file and not data_args.comic_hierarchical_sampling:
             raise ValueError("comic_group_weights_file needs comic_hierarchical_sampling")
         for name in ("comic_chain_probability", "comic_count_with_boxes_probability",
-                     "comic_graph_relations_probability"):
+                     "comic_graph_relations_probability", "comic_graph_inline_full_share",
+                     "comic_graph_chain_probability"):
             if not 0 <= getattr(data_args, name) <= 1:
                 raise ValueError(f"{name} must be in [0, 1]")
         for name in ("comic_identity_pair_share", "comic_identity_positive_share",
@@ -143,6 +144,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 graph_relations_probability=self.data_args.comic_graph_relations_probability,
                 sparse_page_panels=self.data_args.comic_sparse_page_panels,
                 sparse_caption_boost=self.data_args.comic_sparse_caption_boost,
+                graph_layouts=self.data_args.comic_graph_layouts or None,
+                graph_inline_full_share=self.data_args.comic_graph_inline_full_share,
             )
             self._adaptive = None
             # One versioned state file carries adaptive multipliers and the sampling phase.
@@ -253,6 +256,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 item["answer_format"] = actual
         task["turn_summary"] = [(t["family"], t["answer_format"], t.get("skill_group"), bool(t.get("chain")))
                                 for t in tasks]
+        if self.data_args.comic_link_token_weight != 1 or self.data_args.comic_pair_token_weight != 1:
+            self._mark_link_spans(messages, tasks)
         task["page_fallback"] = fallback
         cooked = EnergonSample(
             **keys, image=images[0] if len(images) == 1 else None,
@@ -274,7 +279,14 @@ class ComicBatchEncoder(PackedBatchEncoder):
 
         selector = self._selector
         tasks = [first]
-        if (count == 1 and self.data_args.comic_chain_probability > 0
+        if (count == 1 and (first.get("assoc") or {}).get("layout") == "inline"
+                and self.data_args.comic_graph_chain_probability > 0
+                and rng.random() < self.data_args.comic_graph_chain_probability):
+            followup = selector.assoc_followup(documents[0], first, rng)
+            if followup is not None:
+                tasks = [first, followup]
+                self.record("graph_chain_samples")
+        elif (count == 1 and self.data_args.comic_chain_probability > 0
                 and rng.random() < self.data_args.comic_chain_probability):
             chained = selector.chain(documents[0], rng)
             if chained:
@@ -309,6 +321,18 @@ class ComicBatchEncoder(PackedBatchEncoder):
             spent += extra
         self.record(f"turns_{len(tasks)}_of_{turns}")
         return tasks
+
+    def _mark_link_spans(self, messages, tasks):
+        """Character spans of link values on each assistant answer (data/comic_assoc.py);
+        the packed-batch encoder turns them into per-token loss weights."""
+        from data.comic_assoc import link_spans
+        answers = [part for m in messages if m["role"] == "assistant" for part in m["content"]
+                   if part.get("type") == "text"]
+        for part, item in zip(answers, tasks):
+            spans = link_spans(item, part["text"], self.data_args.comic_link_token_weight,
+                               self.data_args.comic_pair_token_weight)
+            if spans:
+                part["link_spans"] = spans
 
     def apply_variants(self, task, page, rng):
         """Single-page load-time variants (data/comic_variants.py); seeded, so
@@ -386,6 +410,15 @@ class ComicBatchEncoder(PackedBatchEncoder):
             "assistant_tokens": int((encoded.labels != -100).sum()),
             "tokens": encoded.length,
         }
+        if encoded.loss_multiplier is not None:   # link-weighted tokens per turn's family
+            from data.energon_dataloader import supervised_runs
+            counts = {}
+            runs = supervised_runs((encoded.labels != -100).int())
+            for (start, end), family in zip(runs, encoded.comic["families"]):
+                n = int((encoded.loss_multiplier[start:end] > 1).sum())
+                if n:
+                    counts[family] = counts.get(family, 0) + n
+            encoded.comic["link_tokens"] = counts
         self.record("encoded")
         self.record(f"encoded_{consumed}_pages")
         return encoded, consumed, None

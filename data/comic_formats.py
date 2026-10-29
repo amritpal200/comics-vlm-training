@@ -40,6 +40,8 @@ BOX_ANSWER_FAMILIES = {"detection", "identity_retrieval", "identity_retrieval_cr
                        "tail_links", "caption_localization", "panel_navigation", "panel_selection",
                        "character_identity"}
 _BOX_FIELDS = {"bbox", "box", "boxes"}
+# Box pairs under varied key names (e04, data/comic_assoc.py): every box is rounded.
+ANY_BOX_FAMILIES = {"e2e_speaker_pairs", "e2e_tail_pairs", "e2e_character_groups"}
 
 
 class Coordinate(int):
@@ -90,6 +92,16 @@ def _fields(value, tokens):
     return value
 
 
+def _any_boxes(value, tokens):
+    if is_box(value):
+        return [_round(v, tokens) for v in value]
+    if isinstance(value, dict):
+        return {k: _any_boxes(v, tokens) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_any_boxes(v, tokens) for v in value]
+    return value
+
+
 def format_coordinates(output, family, coordinate_format):
     """Answer with box coordinates in the requested format (unchanged for "")."""
     if not coordinate_format:
@@ -97,6 +109,8 @@ def format_coordinates(output, family, coordinate_format):
     if coordinate_format not in COORDINATE_FORMATS:
         raise ValueError(f"Unknown coordinate format: {coordinate_format}")
     tokens = coordinate_format == "tokens"
+    if family in ANY_BOX_FAMILIES:
+        return _any_boxes(output, tokens)
     if family in BOX_ANSWER_FAMILIES and isinstance(output, list):
         return _boxes(output, tokens) if all(not isinstance(v, dict) for v in output) else _fields(output, tokens)
     if family == "detection_multi" and isinstance(output, dict):

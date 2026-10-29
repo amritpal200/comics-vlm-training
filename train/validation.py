@@ -13,15 +13,30 @@ def validation_due(step, data):
 
 
 @torch.no_grad()
-def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False):
-    """Token-summed CE without backward or a full sequence-by-vocab allocation."""
+def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False, link_mask=None):
+    """Token-summed CE without backward or a full sequence-by-vocab allocation.
+    With ``link_mask`` (e04 link-value tokens) also returns (link loss, link correct) from
+    the same logits: the head runs the same number of times on every rank."""
     total = hidden.new_zeros((), dtype=torch.float32)
     correct = hidden.new_zeros((), dtype=torch.int64)
-    for states, targets in zip(hidden.chunk(chunks), labels.chunk(chunks)):
+    link_total = hidden.new_zeros((), dtype=torch.float32)
+    link_correct = hidden.new_zeros((), dtype=torch.int64)
+    masks = link_mask.chunk(chunks) if link_mask is not None else [None] * chunks
+    for states, targets, mask in zip(hidden.chunk(chunks), labels.chunk(chunks), masks):
         logits = head(states).float()
-        total += F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum")
-        if return_correct:
-            correct += ((logits.argmax(-1) == targets) & (targets != -100)).sum()
+        if mask is None:
+            total += F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum")
+        else:
+            losses = F.cross_entropy(logits, targets, ignore_index=-100, reduction="none")
+            total += losses.sum()
+            link_total += losses[mask].sum()
+        if return_correct or mask is not None:
+            hits = (logits.argmax(-1) == targets) & (targets != -100)
+            correct += hits.sum()
+            if mask is not None:
+                link_correct += hits[mask].sum()
+    if link_mask is not None:
+        return total, correct, link_total, link_correct
     return (total, correct) if return_correct else total
 
 
@@ -106,6 +121,7 @@ def validate(trainer):
             # Validation reports per-token loss within each family; drop training-only weights.
             for key in ("loss_weights", "num_examples", "loss_weights_sqrt", "loss_norm_sqrt"):
                 batch.pop(key, None)
+            link_mask = batch.pop("link_token_mask", None)   # e04: link-value tokens
             batch = {k: v.to(trainer.device) if isinstance(v, torch.Tensor) else v
                      for k, v in batch.items()}
             if "pixel_values" in batch:
@@ -115,9 +131,15 @@ def validate(trainer):
                     batch, parallel_dims=trainer.parallel_dims)
                 hidden = trainer.model(inputs, special_tokens={"image_id": trainer.image_token_id},
                                        **extra)
-                loss, correct = chunked_eval_loss(hidden, labels, trainer.model.lm_head,
-                                                   trainer.training_args.loss_chunks,
-                                                   return_correct=True)
+                if link_mask is not None:
+                    link_mask = link_mask.to(labels.device) & (labels != -100)
+                    loss, correct, link_loss, link_correct = chunked_eval_loss(
+                        hidden, labels, trainer.model.lm_head, trainer.training_args.loss_chunks,
+                        return_correct=True, link_mask=link_mask)
+                else:
+                    loss, correct = chunked_eval_loss(hidden, labels, trainer.model.lm_head,
+                                                       trainer.training_args.loss_chunks,
+                                                       return_correct=True)
             if records and score:
                 record = records[0]
                 values = torch.stack((loss.double(), loss.new_tensor(count).double(),
@@ -127,6 +149,11 @@ def validate(trainer):
                     if key not in breakdown:
                         breakdown[key] = torch.zeros_like(values)
                     breakdown[key] += values
+                if link_mask is not None and bool(link_mask.any()):
+                    link_values = torch.stack((link_loss.double(), link_mask.sum().double(),
+                                               link_correct.double(), loss.new_tensor(1).double()))
+                    key = f"link/{record['family']}"
+                    breakdown[key] = breakdown.get(key, torch.zeros_like(values)) + link_values
             if score:
                 totals[0] += loss.double()
                 totals[1] += count

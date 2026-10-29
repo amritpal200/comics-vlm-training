@@ -11,6 +11,8 @@ V2_DEFAULTS = {
     "comic_count_with_boxes_probability": 0.0, "comic_graph_relations_probability": 0.0,
     "comic_coordinate_format": "",  # values of the runs before these switches existed
     "comic_sparse_page_panels": 0, "comic_sparse_caption_boost": 2.0,
+    "comic_graph_layouts": {}, "comic_graph_inline_full_share": 0.4, "comic_graph_chain_probability": 0.0,
+    "comic_link_token_weight": 1.0, "comic_pair_token_weight": 1.0,  # e04
 }
 
 

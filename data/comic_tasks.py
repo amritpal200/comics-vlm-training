@@ -52,7 +52,8 @@ class TaskSelector:
                  paraphrase_probability=0., relation_pairs_probability=0.,
                  drawn_references=True, hierarchical=False, group_correction=None,
                  density_multiplier=False, count_with_boxes_probability=0.,
-                 graph_relations_probability=0., sparse_page_panels=0, sparse_caption_boost=1.):
+                 graph_relations_probability=0., sparse_page_panels=0, sparse_caption_boost=1.,
+                 graph_layouts=None, graph_inline_full_share=.4):
         from comic_maestro.instructions.context import weights_for
 
         if (len(page_probabilities) not in (3, 4)
@@ -103,6 +104,14 @@ class TaskSelector:
         self.density_multiplier = density_multiplier
         self.count_with_boxes_probability = count_with_boxes_probability
         self.graph_relations_probability = graph_relations_probability
+        # e04 (data/comic_assoc.py): layout of a graph draw; None keeps the edge list (e02).
+        if graph_layouts:
+            from data.comic_assoc import LAYOUTS
+            if set(graph_layouts) - set(LAYOUTS) or any(w < 0 for w in graph_layouts.values()) \
+                    or not sum(graph_layouts.values()):
+                raise ValueError(f"graph_layouts: nonnegative weights over {LAYOUTS}")
+        self.graph_layouts = dict(graph_layouts) if graph_layouts else None
+        self.graph_inline_full_share = graph_inline_full_share
         self.phase = "main"
         self.sparse_page_panels = sparse_page_panels
         self.sparse_caption_boost = sparse_caption_boost
@@ -200,7 +209,8 @@ class TaskSelector:
         if task["family"] != family:
             raise ValueError("context_index family does not match resolved recipe")
         if self.graph_relations_probability > 0 or self.count_with_boxes_probability > 0:
-            variant = self._structure_variant(resolver, task, family, recipe, question, rng)
+            variant = self._structure_variant(resolver, task, family, recipe, question, rng,
+                                              sparse=is_sparse(documents[0], self.sparse_page_panels))
             if variant is not None:
                 length = self.sizer.length(variant)
                 cap = bucket(length, self.sizer.config)
@@ -343,9 +353,12 @@ class TaskSelector:
                       for e in families.get("page_structure", [])), None)
         return None if entry is None else resolver.resolve(entry[0], entry[1])["output"]
 
-    def _structure_variant(self, resolver, task, family, recipe, question, rng):
+    def _structure_variant(self, resolver, task, family, recipe, question, rng, sparse=False):
         """Grounded count or page graph built from page_structure; None if not drawn/eligible.
-        The rng is used only for an enabled variant, so disabled switches change nothing."""
+        The rng is used only for an enabled variant, so disabled switches change nothing.
+        With graph_layouts (e04) a graph draw may be an inline graph or box pairs; sparse
+        pages get none (a graph is detection plus links), and a graph longer than the
+        enabled context buckets is skipped, never truncated."""
         from data.comic_sampling import category_of, recipe_phrase
         from data.comic_variants import GRAPH_FAMILIES, graph_relations, grounded_count
 
@@ -361,8 +374,36 @@ class TaskSelector:
         if family in GRAPH_FAMILIES and self.graph_relations_probability > 0:
             if rng.random() < self.graph_relations_probability:
                 structure = self._structure(resolver)
-                return None if structure is None else graph_relations(structure, family, rng)
+                if structure is None:
+                    return None
+                if self.graph_layouts is None:
+                    return graph_relations(structure, family, rng)
+                if sparse:
+                    return None
+                from comic_maestro.instructions.context import bucket
+                from data.comic_assoc import assoc_graph
+                variant = assoc_graph(structure, family, self.graph_layouts, rng, self.graph_inline_full_share)
+                if variant is None or bucket(self.sizer.length(variant), self.sizer.config) not in self.context_weights:
+                    return None
+                return variant
         return None
+
+    def assoc_followup(self, document, first, rng):
+        """Second turn of the optional graph chain (e04): the first turn's inline graph
+        written as box pairs, which teaches the benchmark layout. None if unavailable."""
+        from data.comic_assoc import box_pairs
+        from data.comic_resolver import TrainingCompactResolver as CompactResolver
+        structure = self._structure(CompactResolver(document, self.catalog))
+        trigger = (first.get("assoc") or {}).get("trigger")
+        if structure is None or trigger is None:
+            return None
+        task = box_pairs(structure, trigger, rng)
+        if task is not None:
+            task["chain"] = True
+            for key in ("requested_pages", "context_bucket", "requested_context"):
+                task[key] = first.get(key)
+            task["estimated_context_tokens"] = self.sizer.length(task)
+        return task
 
     def _eligible_entries(self, resolver, allow_drawn):
         """family -> [(recipe, question, length, cap)] over enabled context buckets."""
@@ -467,7 +508,7 @@ class TaskSelector:
                 variant, length = combined
                 variant["categories"] = [c for c in (DETECTION_KEYS.get(n) for n in variant["combined_categories"])]
         if variant is None:
-            variant = self._structure_variant(resolver, task, family, recipe, question, rng)
+            variant = self._structure_variant(resolver, task, family, recipe, question, rng, sparse=sparse)
             if variant is not None:
                 length = self.sizer.length(variant)
         if variant is None and rng.random() < self.relation_pairs_probability:
