@@ -162,7 +162,7 @@ class MiniBatchReuseTests(unittest.TestCase):
         trainer.training_args = types.SimpleNamespace(max_grad_norm=1e9)
         trainer.image_token_id, trainer.global_step = 10, 0
         trainer.rl_state = {"step": 0}
-        trainer.generator = types.SimpleNamespace(sync=lambda m: None)
+        trainer.generator = types.SimpleNamespace(sync=lambda m: None, offload=lambda: None)
         groups = [({"family": "counting", "id": g}, [Rollout([20 + g, 30 + k], "x", False) for k in range(2)],
                    [1.0, 0.0]) for g in range(4)]
         trainer.rollouts = lambda stats: groups

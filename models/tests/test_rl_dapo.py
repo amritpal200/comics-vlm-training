@@ -171,6 +171,7 @@ class GenerationBucketTests(unittest.TestCase):
         """Calls hold one length bucket; caps follow the reference length; OOM splits a call."""
         from rl.generation import RolloutGenerator
         gen = object.__new__(RolloutGenerator)
+        gen._on_device = lambda: None
         calls = []
 
         def fake_chunk(chunk, prompts, caps, results, n, greedy, temperature, top_p):
@@ -194,6 +195,7 @@ class GenerationBucketTests(unittest.TestCase):
         """A cuDNN kernel launch that fails for memory (CUDA error 2) splits the call like an OOM."""
         from rl.generation import RolloutGenerator
         gen = object.__new__(RolloutGenerator)
+        gen._on_device = lambda: None
         calls = []
 
         def fake_chunk(chunk, prompts, caps, results, n, greedy, temperature, top_p):

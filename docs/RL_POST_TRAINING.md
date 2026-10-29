@@ -220,3 +220,18 @@ from never letting the GPU wait for the CPU:
 - **SFT guard:** the first guard step had loss 1.09 and grad norm 45 (clipped to 1). Later steps
   fell to 0.43 / 3.0. The guard uses the data-v2 pipeline (new task forms, integer coordinates),
   which run 1 never trained on, so it also teaches new data, equally for RA and RB.
+
+### Smoke tests 2026-10-29 (1 node, 4 rollout batches; jobs 48223638 RB, 48224748 RC)
+
+- **RB passed every stage:** family re-check at batch 2, SFT step, validation (`val/macro_family_loss`
+  0.841) and checkpoint at batch 4.
+- **RB sequence clip fraction: 15–20% per side** (about a third of all responses). Mini-batch 1 never
+  clips, so about half of the off-policy responses get no gradient. That is higher than the ~15%
+  reported in the GSPO paper. We kept the plan's 3e-4 / 4e-4; watch `rl/lag{1,2,3}/seq_clip_fraction`.
+- **RC ran out of memory in the SFT guard step** (FSDP gradient accumulation, after batch 3). The GPU
+  was near its limit in all runs: the generation model (~4.4 GB) stayed on the GPU while training, and
+  blocks cached by the RL update were kept. Fixed: the generation model moves to CPU outside generation
+  (2.5 s out, 0.8 s back; weights and greedy answers checked identical on GPU), and the cache is
+  released before the SFT step. The re-check now syncs the current policy first.
+- **Time costs at 1 node:** family re-check about 10 min (long graph answers), validation 18.5 min
+  (about 5 min expected on 16 GPUs).

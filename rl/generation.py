@@ -47,10 +47,21 @@ class RolloutGenerator:
         self.model_dir = str(model_dir)
         self._adapter = None
 
+    def offload(self):
+        """Move the generation model to CPU while the GPU trains (~4.4 GB): the SFT guard step
+        ran out of memory with it resident (RC smoke test 48224748)."""
+        self.model.to("cpu")
+        torch.cuda.empty_cache()
+
+    def _on_device(self):
+        if next(self.model.parameters()).device != self.device:
+            self.model.to(self.device)
+
     @torch.no_grad()
     def sync(self, train_model):
         """Copy the training model's weights into the generation model (tied lm_head)."""
         from models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
+        self._on_device()
         if self._adapter is None:
             self._adapter = Qwen35StateDictAdapter(train_model.config, self.model_dir)
         state = {}
@@ -83,6 +94,7 @@ class RolloutGenerator:
         length_ratio x reference answer tokens)): runaway answers stop early (they would be
         truncated -> reward 0 anyway). A call that runs out of memory is split in half."""
         torch.manual_seed(seed)
+        self._on_device()
         torch.cuda.empty_cache()   # training blocks cached by PyTorch leave no room for cuDNN otherwise
         caps = []
         for p in prompts:

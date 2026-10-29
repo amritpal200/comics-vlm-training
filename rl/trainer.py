@@ -296,7 +296,7 @@ class RLTrainer(Trainer):
         groups = self.rollouts(stats)
         generation_time = time.perf_counter() - start
         stats["max/memory_generation_gb"] = torch.cuda.max_memory_allocated(self.device) / 2 ** 30
-        torch.cuda.empty_cache()  # release the generation KV cache before the training passes
+        self.generator.offload()  # generation model to CPU; releases the KV cache before the training passes
         torch.cuda.reset_peak_memory_stats(self.device)
         t = time.perf_counter()
         from rl.gspo import length_bucket
@@ -474,6 +474,7 @@ class RLTrainer(Trainer):
         if not excluded:
             return
         from rl.rewards import reward
+        self.generator.sync(self.model)   # measure the current policy
         per = max(1, self.rl.reenable_prompts // (len(excluded) * self.world_size))
         totals = torch.zeros(len(excluded), 3, device=self.device)  # passes, reward sum, n
         for i, family in enumerate(excluded):
@@ -487,6 +488,7 @@ class RLTrainer(Trainer):
                 for r in rollouts:
                     value = 0.0 if r.truncated else reward(prompt["task"], prompt["spec"], r.text).total
                     totals[i] += torch.tensor([float(value >= 0.9), value, 1.0], device=self.device)
+        self.generator.offload()
         torch.distributed.all_reduce(totals)
         for i, family in enumerate(excluded):
             passes, total, n = totals[i].tolist()
@@ -503,6 +505,7 @@ class RLTrainer(Trainer):
         if self._sft_iterator is None:
             self._sft_iterator = self.batch_generator()
         batches = [next(self._sft_iterator) for _ in range(max(1, self.current_accum_target))]
+        torch.cuda.empty_cache()   # RL-update blocks cached by PyTorch; the SFT step needs other shapes
         self.train_step(batches, optimizer)   # increments global_step and logs like SFT
         self._flush_log()   # emit now: deferred to the next SFT step, W&B drops it (step already passed)
         scheduler.step()
