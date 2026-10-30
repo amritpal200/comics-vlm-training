@@ -218,6 +218,17 @@ class GenerationBucketTests(unittest.TestCase):
             gen.generate([{"cap": 64}] * 2, n=1, max_new_tokens=64, seed=0, batch_rows=16)
 
 
+class ImageTests(unittest.TestCase):
+    def test_slivers_are_letterboxed_like_training(self):
+        """An RL prompt image above 200:1 (a thin crop) is padded, not passed on: the processor
+        rejects it (rb_gspo job 48247914 crashed at batch 117 on 240:1)."""
+        from PIL import Image
+        from data.energon_dataloader import pad_to_aspect_ratio
+        padded = pad_to_aspect_ratio(Image.new("RGB", (960, 4)))
+        self.assertLessEqual(max(padded.size) / min(padded.size), 200)
+        self.assertEqual(padded.size[0], 960)
+
+
 class PromptSetTests(unittest.TestCase):
     """Builder + materialize on the synthetic TARs: reference answers score 1."""
 

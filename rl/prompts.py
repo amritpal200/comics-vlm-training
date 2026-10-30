@@ -197,6 +197,7 @@ def materialize(item, root, *, pool="sft", coordinate_format="integer", max_imag
     from data.comic_tasks import render_messages_with_spec
     from data.comic_validation import load_pages
     from data.comic_variants import crop_query
+    from data.energon_dataloader import pad_to_aspect_ratio
     from PIL import Image
 
     rng = random.Random(item["seed"])
@@ -219,7 +220,10 @@ def materialize(item, root, *, pool="sft", coordinate_format="integer", max_imag
         w, h = image.size
         scale = min(1.0, max_image_size / max(w, h))
         size = (max(1, round(w * scale)), max(1, round(h * scale)))
-        resized.append(image.resize(size, Image.Resampling.BICUBIC) if size != image.size else image)
+        image = image.resize(size, Image.Resampling.BICUBIC) if size != image.size else image
+        # Letterbox slivers (e.g. a thin character crop) like the training loader: the processor
+        # rejects aspect ratios above 200 (rb_gspo job 48247914 crashed on 240:1 at batch 117).
+        resized.append(pad_to_aspect_ratio(image))
     answer_format = rng.choice(FORMATS)
     messages, used, spec = render_messages_with_spec(task, len(resized), answer_format, rng,
                                                      coordinate_format, pool)
