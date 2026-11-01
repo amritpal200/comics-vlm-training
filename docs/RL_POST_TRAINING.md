@@ -235,3 +235,21 @@ from never letting the GPU wait for the CPU:
   released before the SFT step. The re-check now syncs the current policy first.
 - **Time costs at 1 node:** family re-check about 10 min (long graph answers), validation 18.5 min
   (about 5 min expected on 16 GPUs).
+
+## rd_e04_dapo: DAPO on e04 (2026-11-01)
+
+- **Why:** ra_dapo (from run 1) improved the rewarded tasks but lost the end-to-end box-pair format
+  (PopManga e2e speaker 0.433 → 0.014); e04 has that format (0.632 at step 1700).
+- **What:** same DAPO setup as ra_dapo, plus:
+  - start from e04's HF export;
+  - prompt recipe `e04` (`rl/prompts.py RL_GROUPS_E04`, `utils/build_rl_prompts.py --recipe e04`) with
+    end-to-end answers `e2e_speaker_pairs`, `e2e_tail_pairs`, `e2e_character_groups` (~19% of the
+    80k-item set `rl_prompts/v2_e04`);
+  - SFT guard steps on e04's data settings; v4 validation; no excluded families.
+- **Rewards:**
+  - box pairs: `rl/rewards.py box_pairs_reward`. Predicted boxes are merged, matched 1:1 to the reference
+    at IoU ≥ 0.5, and pairs translated to reference IDs; reward = 0.85 pair F1 + 0.15 box F1. A
+    detection-style answer (`{"text_box"}` only) is invalid and scores 0.
+  - groups of boxes: `groups_f1`.
+- **Checks:** reference answers score 1 on 180 real items in all three format pools; 313 tests pass
+  (16 baseline failures unchanged).

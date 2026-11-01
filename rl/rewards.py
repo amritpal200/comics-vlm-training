@@ -101,6 +101,35 @@ def groups_f1(pred_groups, gold_groups):
     return pair_f1(pred, gold)
 
 
+def box_pairs_reward(pred, gold):
+    """End-to-end links written as box pairs (e2e_speaker_pairs / e2e_tail_pairs, the benchmark
+    layout): predicted boxes are merged, matched 1:1 to the reference boxes (IoU >= 0.5) and the
+    pairs translated to reference IDs; a pair whose ends do not both match is a false positive.
+    0.85 x pair F1 + 0.15 x box F1 (texts and targets found), so a model that finds the regions
+    but links few of them still gets a signal."""
+    if not gold:
+        raise ValueError("empty reference")
+    keys = list(gold[0])
+    if not isinstance(pred, list) or not all(isinstance(x, dict) and list(x) == keys and all(valid_box(x[k]) for k in keys)
+                                             for x in pred):
+        raise ValueError("expected box pairs with the requested keys")
+    a, b = keys
+    gold_sources, gold_s = unique_boxes([g[a] for g in gold])
+    gold_targets, gold_t = unique_boxes([g[b] for g in gold])
+    reference = {(gold_s[i], gold_t[i]) for i in range(len(gold))}
+    sources, s_index = unique_boxes([x[a] for x in pred])
+    targets, t_index = unique_boxes([x[b] for x in pred])
+    s_id, t_id = match_to_regions(sources, gold_sources), match_to_regions(targets, gold_targets)
+    predicted = {(s_index[i], t_index[i]) for i in range(len(pred))}
+    translated = {(s_id[s], t_id[t]) for s, t in predicted if s in s_id and t in t_id}
+    unmatched = sum(1 for s, t in predicted if s not in s_id or t not in t_id)
+    tp = len(translated & reference)
+    pairs = f1(tp, len(translated - reference) + unmatched, len(reference - translated))
+    found = f1(len(s_id) + len(t_id), len(sources) + len(targets) - len(s_id) - len(t_id),
+               len(gold_sources) + len(gold_targets) - len(s_id) - len(t_id))
+    return 0.85 * pairs + 0.15 * found, {"pair_f1": pairs, "box_f1": found}
+
+
 def _nodes(value):
     if not isinstance(value, list) or not all(isinstance(n, dict) and set(n) == {"id", "bbox"}
                                              and isinstance(n["id"], int) and valid_box(n["bbox"]) for n in value):
@@ -177,6 +206,10 @@ def _family_reward(family, pred, gold, weights):
         return sum(scores.values()) / len(scores), scores
     if family in ("graph_speaker", "graph_tail", "graph_groups"):
         return graph_reward(pred, gold)
+    if family in ("e2e_speaker_pairs", "e2e_tail_pairs"):
+        return box_pairs_reward(pred, gold)
+    if family == "e2e_character_groups":   # groups of boxes, scored as same-identity pairs
+        return groups_f1(pred, gold), {}
     if family in ("speaker_pairs", "tail_pairs", "identity_pairs"):
         if not isinstance(pred, list) or not all(isinstance(p, list) and len(p) == 2 and all(isinstance(i, int) for i in p)
                                                  for p in pred):
@@ -228,6 +261,7 @@ RL_FAMILIES = (
     "sequence_page_counts", "counting_grounded", "character_identity", "identity_retrieval",
     "identity_retrieval_crop", "panel_selection", "panel_navigation", "caption_selection",
     "sequence_navigation", "reading_order", "ocr", "transcription", "panel_text", "sequence_transcription",
+    "e2e_speaker_pairs", "e2e_tail_pairs", "e2e_character_groups",   # e04 box-pair / group answers
 )
 
 

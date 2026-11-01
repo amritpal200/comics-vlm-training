@@ -26,7 +26,8 @@ def work(job):
     catalog = TaskCatalog.load(a.catalog)
     tokenizer = AutoTokenizer.from_pretrained(a.model_dir)
     items = build_items(a.root, catalog, tokenizer, shards=shards, count=count, seed=a.seed * 1000 + index,
-                        multi_share=a.multi_share, sparse_page_panels=a.sparse_page_panels, excluded=a.exclude)
+                        multi_share=a.multi_share, sparse_page_panels=a.sparse_page_panels, excluded=a.exclude,
+                        recipe=a.recipe)
     counts = Counter()
 
     def counted():
@@ -54,6 +55,8 @@ def main():
     p.add_argument("--sparse-page-panels", type=int, default=2)
     p.add_argument("--exclude", nargs="*", default=[])
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--recipe", default="v1", choices=["v1", "e04"],
+                   help="Group shares (rl/prompts.py RECIPES): v1 = RA/RB/RC, e04 = with end-to-end answers")
     a = p.parse_args()
     from data.comic_stream import read_splits
     import random

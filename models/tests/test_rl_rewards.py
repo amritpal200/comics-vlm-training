@@ -202,5 +202,53 @@ class RewardTests(unittest.TestCase):
         self.assertLess(per, 50, f"{per:.1f} ms per 30-box detection reward")
 
 
+
+class EndToEndRewardTests(unittest.TestCase):
+    """e04 box-pair / box-group answers (rl/rewards.py box_pairs_reward, groups_f1)."""
+    GOLD = [{"text_box": [0, 0, 100, 100], "speaker_box": [500, 0, 700, 300]},
+            {"text_box": [200, 0, 300, 100], "speaker_box": [500, 0, 700, 300]},
+            {"text_box": [0, 500, 100, 600], "speaker_box": [100, 600, 300, 900]}]
+
+    def score(self, pred):
+        from rl.rewards import box_pairs_reward
+        return box_pairs_reward(pred, self.GOLD)
+
+    def test_perfect_and_slightly_shifted(self):
+        self.assertAlmostEqual(self.score(self.GOLD)[0], 1.0)
+        shifted = [{k: [v[0] + 3, v[1] + 3, v[2] + 3, v[3] + 3] for k, v in g.items()} for g in self.GOLD]
+        self.assertAlmostEqual(self.score(shifted)[0], 1.0)   # IoU >= 0.5 matches
+
+    def test_wrong_speaker_missing_pair_and_extra(self):
+        wrong = [dict(self.GOLD[0]), dict(self.GOLD[1]), {**self.GOLD[2], "speaker_box": [500, 0, 700, 300]}]
+        value, parts = self.score(wrong)
+        self.assertAlmostEqual(parts["pair_f1"], 2 / 3)
+        value, parts = self.score(self.GOLD[:1])
+        self.assertAlmostEqual(parts["pair_f1"], 0.5)                     # 1 tp, 2 fn
+        extra = self.GOLD + [{"text_box": [800, 800, 900, 900], "speaker_box": [500, 0, 700, 300]}]
+        self.assertLess(self.score(extra)[1]["pair_f1"], 1.0)             # unmatched pair = false positive
+        self.assertEqual(self.score([])[0], 0.0)
+
+    def test_detection_style_answer_is_invalid(self):
+        """The e01-e03 failure ({"text_box"} only) must score 0, not partial credit."""
+        from rl.rewards import box_pairs_reward
+        with self.assertRaises(ValueError):
+            box_pairs_reward([{"text_box": g["text_box"]} for g in self.GOLD], self.GOLD)
+
+    def test_end_to_end_through_reward(self):
+        """Rendered reference answers score 1 in every format; groups use the group scorer."""
+        import random as _random
+        from data.comic_formats import FORMATS, render_answer_with_spec
+        from rl.rewards import reward
+        groups = [[[0, 0, 100, 100], [400, 0, 500, 100]], [[200, 0, 300, 100]]]
+        for family, output in (("e2e_speaker_pairs", self.GOLD), ("e2e_character_groups", groups)):
+            for fmt in FORMATS:
+                for seed in range(4):
+                    _, answer, _, spec = render_answer_with_spec(output, fmt, _random.Random(seed), family, "integer")
+                    r = reward({"family": family, "output": output}, spec, answer)
+                    self.assertTrue(r.valid and abs(r.total - 1) < 1e-9, (family, fmt, answer, r))
+        bad = '[{"bbox": [0, 0, 100, 100]}]'   # detection-style answer to the groups task
+        _, _, _, spec = render_answer_with_spec(groups, "normal", _random.Random(0), "e2e_character_groups", "integer")
+        self.assertEqual(reward({"family": "e2e_character_groups", "output": groups}, spec, bad).total, 0.0)
+
 if __name__ == "__main__":
     unittest.main()

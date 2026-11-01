@@ -24,12 +24,30 @@ RL_GROUPS = {
     "selection": (0.05, ("panel_selection", "panel_navigation", "caption_selection", "sequence_navigation",
                          "reading_order")),
 }
+# RL on e04 (rd_e04_dapo): the end-to-end answers e04 learned (box pairs, groups of boxes) get
+# their own group, so RL keeps and improves them; DAPO alone lost them (e2e speaker 0.43 -> 0.01).
+RL_GROUPS_E04 = {
+    "detection": (0.21, ("detection", "detection_multi")),
+    "e2e": (0.25, ("e2e_speaker_pairs", "e2e_tail_pairs", "e2e_character_groups")),
+    "links": (0.14, ("speaker_pairs", "tail_pairs", "identity_pairs", "speaker_links", "tail_links")),
+    "counting": (0.11, ("counting", "counting_grounded", "sequence_counting", "sequence_page_counts")),
+    "graph": (0.08, ("graph_speaker", "graph_tail", "graph_groups")),
+    "retrieval": (0.08, ("identity_retrieval", "identity_retrieval_crop")),
+    "ocr": (0.07, ("ocr", "transcription", "panel_text", "sequence_transcription")),
+    "identity": (0.03, ("character_identity",)),
+    "selection": (0.03, ("panel_selection", "panel_navigation", "caption_selection", "sequence_navigation",
+                         "reading_order")),
+}
+# e2e weight 0.25 builds ~20% (not every page has links, tails or two characters).
+RECIPES = {"v1": RL_GROUPS, "e04": RL_GROUPS_E04}
 MULTI_FAMILIES = {"sequence_counting", "sequence_page_counts", "sequence_transcription", "sequence_navigation"}
-DENSE_GROUPS = ("detection", "graph")
+DENSE_GROUPS = ("detection", "graph", "e2e")
 DENSE_OBJECTS = 15
-FAMILY_GROUP = {f: g for g, (_, families) in RL_GROUPS.items() for f in families}
+FAMILY_GROUP = {f: g for groups in RECIPES.values() for g, (_, families) in groups.items() for f in families}
 _VARIANT_BASE = {"graph_speaker": "speaker_links", "graph_tail": "tail_links", "graph_groups": "character_identity",
-                 "speaker_pairs": "speaker_links", "tail_pairs": "tail_links", "identity_pairs": "character_identity"}
+                 "speaker_pairs": "speaker_links", "tail_pairs": "tail_links", "identity_pairs": "character_identity",
+                 "e2e_speaker_pairs": "speaker_links", "e2e_tail_pairs": "tail_links",
+                 "e2e_character_groups": "character_identity"}
 
 
 def _windows(run, rng, multi_share):
@@ -48,13 +66,14 @@ def _windows(run, rng, multi_share):
 class ItemBuilder:
     """Resolve one RL item for a page window; reuses the SFT task selector machinery."""
 
-    def __init__(self, catalog, tokenizer, seq_len=30720, sparse_page_panels=2):
+    def __init__(self, catalog, tokenizer, seq_len=30720, sparse_page_panels=2, recipe="v1"):
         from data.comic_tasks import TaskSelector
         self.catalog = catalog
         self.selector = TaskSelector(catalog, tokenizer, seq_len=seq_len, page_probabilities=(1., 0., 0., 0.),
                                      context_weights={4096: 1., 8192: 1., 12288: 1., 20480: 1., 28672: 1.},
                                      identity_pair_share=1.0, identity_positive_share=0.5,
                                      sparse_page_panels=sparse_page_panels)
+        self.groups = RECIPES[recipe]
 
     def build(self, documents, rng, *, excluded=()):
         """(family, group, task, crop, pages used) for the window, or None if nothing fits.
@@ -66,13 +85,13 @@ class ItemBuilder:
         multi = len(documents) > 1
         dense = (object_count(documents[0]) or 0) > DENSE_OBJECTS
         sparse = is_sparse(documents[0], self.selector.sparse_page_panels)
-        weights = {g: share * (2.0 if g in DENSE_GROUPS and dense else 1.0) for g, (share, _) in RL_GROUPS.items()}
+        weights = {g: share * (2.0 if g in DENSE_GROUPS and dense else 1.0) for g, (share, _) in self.groups.items()}
         while weights:
             groups = sorted(weights)
             group = rng.choices(groups, weights=[weights[g] for g in groups])[0]
             del weights[group]
-            families = [f for f in RL_GROUPS[group][1] if f not in excluded
-                        and not (sparse and f in ("detection", "detection_multi"))]
+            families = [f for f in self.groups[group][1] if f not in excluded
+                        and not (sparse and (f in ("detection", "detection_multi") or f.startswith("e2e_")))]
             multi_families = [f for f in families if f in MULTI_FAMILIES]
             if multi and multi_families:
                 candidates, pages = multi_families, documents
@@ -107,6 +126,11 @@ class ItemBuilder:
             if family == "detection_multi":
                 combined = sel._combined_detection(resolver, rng)
                 return (combined[0], False) if combined else None
+            if family.startswith("e2e_"):
+                from data.comic_assoc import box_pairs
+                structure = sel._structure(resolver)
+                task = box_pairs(structure, _VARIANT_BASE[family], rng) if structure else None
+                return (task, False) if task is not None and task["family"] == family else None
             if family in ("graph_speaker", "graph_tail", "graph_groups", "speaker_pairs", "tail_pairs", "identity_pairs"):
                 structure = sel._structure(resolver)
                 if structure is None:
@@ -141,11 +165,11 @@ class ItemBuilder:
 
 
 def build_items(root, catalog, tokenizer, *, shards, count, seed=0, multi_share=0.2, sparse_page_panels=2,
-                excluded=(), progress=None):
+                excluded=(), progress=None, recipe="v1"):
     """Yield up to `count` RL items from page windows of the given training TARs."""
     from data.comic_validation import tar_pages
     rng = random.Random(seed)
-    builder = ItemBuilder(catalog, tokenizer, sparse_page_panels=sparse_page_panels)
+    builder = ItemBuilder(catalog, tokenizer, sparse_page_panels=sparse_page_panels, recipe=recipe)
     shards = list(shards)
     rng.shuffle(shards)
     made = 0
