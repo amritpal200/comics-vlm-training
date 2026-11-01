@@ -72,3 +72,21 @@ PopManga gets `*_inline_e2e` tasks (speaker, tail, groups): the prompt asks for 
 key names. The answer is converted to box pairs / groups (`eval_core/scoring.py: inline_to_e2e`; a
 reference to a missing ID is a false positive) and scored like the official `*_e2e` tasks. Tables show
 them as "(inline graph)" rows. MAGI-v3 is compared on the official tasks only.
+
+## e05 (`e05_assoc_groups.toml`): e04 plus fixes for its two weak spots
+
+e04 at step 1700 (REPORT_NOTES §27) had two weak spots:
+- end-to-end clustering: 36% of answers are detection-style `{"bbox"}` lists;
+- speaker links with boxes given: valid but wrong pairs, a sqrt-loss effect.
+
+e05 changes only:
+- `comic_graph_relations_probability_by_family = { character_identity = 0.5 }` (e04 0.3) and
+  `comic_graph_layouts_by_family = { character_identity = { inline = 0.4, edges = 0.1, box_pairs = 0.5 } }`.
+  Speaker and tail keep the global values. These are new optional fields, empty by default; with e04's
+  config the samples are byte-identical to before (200/200 real windows).
+- `comic_pair_token_weight = 4` (e04 2) and `comic_relation_pairs_probability = 0.5` (e04 0.3).
+
+Measured on 1,500 real windows (e04 → e05):
+- group-of-boxes answers 2 → 9;
+- speaker / tail / identity ID pairs 102 / 63 / 21 → 146 / 103 / 31;
+- other association answers unchanged.

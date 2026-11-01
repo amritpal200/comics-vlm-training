@@ -146,6 +146,8 @@ class ComicBatchEncoder(PackedBatchEncoder):
                 sparse_caption_boost=self.data_args.comic_sparse_caption_boost,
                 graph_layouts=self.data_args.comic_graph_layouts or None,
                 graph_inline_full_share=self.data_args.comic_graph_inline_full_share,
+                graph_probability_by_family=self.data_args.comic_graph_relations_probability_by_family,
+                graph_layouts_by_family=self.data_args.comic_graph_layouts_by_family,
             )
             self._adaptive = None
             # One versioned state file carries adaptive multipliers and the sampling phase.

@@ -13,6 +13,7 @@ V2_DEFAULTS = {
     "comic_sparse_page_panels": 0, "comic_sparse_caption_boost": 2.0,
     "comic_graph_layouts": {}, "comic_graph_inline_full_share": 0.4, "comic_graph_chain_probability": 0.0,
     "comic_link_token_weight": 1.0, "comic_pair_token_weight": 1.0,  # e04
+    "comic_graph_relations_probability_by_family": {}, "comic_graph_layouts_by_family": {},  # e05
 }
 
 

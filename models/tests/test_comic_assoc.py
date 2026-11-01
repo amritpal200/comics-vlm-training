@@ -168,6 +168,41 @@ class LayoutMixTests(unittest.TestCase):
             self.assertAlmostEqual(inline[family] / total, .2, delta=.02)
 
 
+class PerFamilyGraphTests(unittest.TestCase):
+    def test_family_override_changes_only_that_family(self):
+        """e05: character_identity gets its own graph probability and layout mix."""
+        from types import SimpleNamespace
+        from data.comic_tasks import TaskSelector
+        selector = object.__new__(TaskSelector)
+        selector.count_with_boxes_probability = 0
+        selector.graph_relations_probability = 0.3
+        selector.graph_layouts = {"inline": .6, "edges": .2, "box_pairs": .2}
+        selector.graph_inline_full_share = .4
+        selector.graph_probability_by_family = {"character_identity": 1.0}
+        selector.graph_layouts_by_family = {"character_identity": {"box_pairs": 1.0}}
+        selector.sizer = SimpleNamespace(length=lambda task: 100, config={})
+        selector.context_weights = {4096: 1.0}
+        selector._structure = lambda resolver: page()
+        import comic_maestro.instructions.context as context
+        bucket = context.bucket
+        context.bucket = lambda length, config: 4096
+        try:
+            rng = random.Random(0)
+            families = Counter()
+            for _ in range(200):
+                task = selector._structure_variant(None, {}, "character_identity", 0, 0, rng)
+                families[task["family"]] += 1
+            self.assertEqual(families, Counter({"e2e_character_groups": 200}))   # always, always box groups
+            layouts = Counter()
+            for _ in range(2000):
+                task = selector._structure_variant(None, {}, "speaker_links", 0, 0, rng)
+                layouts[task["assoc"]["layout"] if task else None] += 1
+            self.assertAlmostEqual(layouts[None] / 2000, .7, delta=.04)        # global probability 0.3
+            self.assertGreater(layouts["inline"], layouts["box_pairs"])          # global layout mix
+        finally:
+            context.bucket = bucket
+
+
 class LinkSpanTests(unittest.TestCase):
     def test_inline_spans_cover_link_values_only(self):
         for seed in range(30):

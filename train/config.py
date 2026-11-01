@@ -455,6 +455,10 @@ class Data:
     # e04 associations (data/comic_assoc.py, Code_trainVLM/sft/d_assoc.md). Layout of a graph
     # draw, {inline, edges, box_pairs: weight}; empty = edge list only (e02 behavior).
     comic_graph_layouts: dict[str, float] = field(default_factory=dict)
+    # e05: per relation family (speaker_links, tail_links, character_identity) overrides of
+    # comic_graph_relations_probability and comic_graph_layouts; empty = global values.
+    comic_graph_relations_probability_by_family: dict[str, float] = field(default_factory=dict)
+    comic_graph_layouts_by_family: dict[str, dict[str, float]] = field(default_factory=dict)
     # Inline draws: share answered as the full graph (characters, tails, texts, all links).
     comic_graph_inline_full_share: float = 0.4
     # Multi-turn samples starting with an inline graph: share whose second turn writes the

@@ -53,7 +53,8 @@ class TaskSelector:
                  drawn_references=True, hierarchical=False, group_correction=None,
                  density_multiplier=False, count_with_boxes_probability=0.,
                  graph_relations_probability=0., sparse_page_panels=0, sparse_caption_boost=1.,
-                 graph_layouts=None, graph_inline_full_share=.4):
+                 graph_layouts=None, graph_inline_full_share=.4, graph_probability_by_family=None,
+                 graph_layouts_by_family=None):
         from comic_maestro.instructions.context import weights_for
 
         if (len(page_probabilities) not in (3, 4)
@@ -112,6 +113,19 @@ class TaskSelector:
                 raise ValueError(f"graph_layouts: nonnegative weights over {LAYOUTS}")
         self.graph_layouts = dict(graph_layouts) if graph_layouts else None
         self.graph_inline_full_share = graph_inline_full_share
+        # e05: per relation family (speaker_links / tail_links / character_identity) overrides of
+        # the graph-draw probability and layout mix; unlisted families use the global values.
+        from data.comic_variants import GRAPH_FAMILIES
+        self.graph_probability_by_family = dict(graph_probability_by_family or {})
+        self.graph_layouts_by_family = {f: dict(w) for f, w in (graph_layouts_by_family or {}).items()}
+        for family, value in self.graph_probability_by_family.items():
+            if family not in GRAPH_FAMILIES or not 0 <= value <= 1:
+                raise ValueError(f"graph_probability_by_family: {family}={value}")
+        for family, weights in self.graph_layouts_by_family.items():
+            from data.comic_assoc import LAYOUTS
+            if (family not in GRAPH_FAMILIES or not self.graph_layouts or set(weights) - set(LAYOUTS)
+                    or any(w < 0 for w in weights.values()) or not sum(weights.values())):
+                raise ValueError(f"graph_layouts_by_family: {family} (needs graph_layouts, weights over {LAYOUTS})")
         self.phase = "main"
         self.sparse_page_panels = sparse_page_panels
         self.sparse_caption_boost = sparse_caption_boost
@@ -208,7 +222,8 @@ class TaskSelector:
                 return task, 1, requested != 1
         if task["family"] != family:
             raise ValueError("context_index family does not match resolved recipe")
-        if self.graph_relations_probability > 0 or self.count_with_boxes_probability > 0:
+        if (self.graph_relations_probability > 0 or self.count_with_boxes_probability > 0
+                or self.graph_probability_by_family):
             variant = self._structure_variant(resolver, task, family, recipe, question, rng,
                                               sparse=is_sparse(documents[0], self.sparse_page_panels))
             if variant is not None:
@@ -371,8 +386,9 @@ class TaskSelector:
                     if variant is not None:
                         variant["category"] = category
                     return variant
-        if family in GRAPH_FAMILIES and self.graph_relations_probability > 0:
-            if rng.random() < self.graph_relations_probability:
+        probability = self.graph_probability_by_family.get(family, self.graph_relations_probability)
+        if family in GRAPH_FAMILIES and probability > 0:
+            if rng.random() < probability:
                 structure = self._structure(resolver)
                 if structure is None:
                     return None
@@ -382,7 +398,8 @@ class TaskSelector:
                     return None
                 from comic_maestro.instructions.context import bucket
                 from data.comic_assoc import assoc_graph
-                variant = assoc_graph(structure, family, self.graph_layouts, rng, self.graph_inline_full_share)
+                layouts = self.graph_layouts_by_family.get(family, self.graph_layouts)
+                variant = assoc_graph(structure, family, layouts, rng, self.graph_inline_full_share)
                 if variant is None or bucket(self.sizer.length(variant), self.sizer.config) not in self.context_weights:
                     return None
                 return variant
