@@ -29,12 +29,14 @@ def chunked_eval_loss(hidden, labels, head, chunks, *, return_correct=False, lin
         else:
             losses = F.cross_entropy(logits, targets, ignore_index=-100, reduction="none")
             total += losses.sum()
-            link_total += losses[mask].sum()
+            # masked sums, not losses[mask]: boolean indexing allocates outside the caching
+            # allocator and ran out of memory near the limit (e05 job 48363509, validation)
+            link_total += (losses * mask).sum()
         if return_correct or mask is not None:
             hits = (logits.argmax(-1) == targets) & (targets != -100)
             correct += hits.sum()
             if mask is not None:
-                link_correct += hits[mask].sum()
+                link_correct += (hits & mask).sum()
     if link_mask is not None:
         return total, correct, link_total, link_correct
     return (total, correct) if return_correct else total
