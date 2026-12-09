@@ -1,8 +1,6 @@
 # Visual Language Models Large-Scale Training
 **Computer Vision Center | VLR Group**
 
-> Contact: [tockier@cvc.uab.cat](mailto:tockier@cvc.uab.cat)
-
 Massive-scale VLM pre-training and finetuning on HPC. Designed and tested for
 **MareNostrum 5** and **JUPITER**.
 
